@@ -1,0 +1,78 @@
+# Optimization log
+
+[Português](iterations.md)
+
+[Current results](yolo-performance.en.md) · [Chart](yolo-performance-history.svg)
+
+Times in ms as RTX / Iris. Each row is one identified run or set; differences
+between processes may include clock variation.
+
+| YOLO FP32 | RTX / Iris | Note |
+|---|---:|---|
+| Per-callback staging | 815.26 / 1036.36 | Local control; 376 uploads and 293 reads in the earlier profile |
+| Resident buffers | 228.93 / 650.79 | 1 upload and 4 reads; WebGPU 102.82 / 293.21 |
+| Conv 3×3 with sliding window | 98.71 / 354.38 | Same 278 kernels |
+| Linear 8-channel Conv 1×1 | 129.00 / 345.08 | Experiment; WebGPU 76.55 / 318.08 |
+| Implicit GEMM | 113.59 / 281.01 | Local memory, 32 × 64 tile |
+| GEMM 1×1 only | 143.39 / 338.32 | High load variation |
+| GEMM 3×3 only | 159.77 / 329.38 | Same |
+| GEMM both | 88.76 / 270.61 | Repeat |
+| GEMM off | 95.52 / 355.14 | Control |
+| GEMM 64 × 64 | 80.59 / 243.27 | WebGPU 170.53 / 292.53; only 5 measurements |
+| Vector accesses A1, A2 | 77.36 / 231.02; 79.05 / 237.92 | 20 per run; WebGPU 75.11 / 268.23 and 75.23 / 268.63 |
+| Model runner | 76.38 / 227.10 | New runner with the Misa input |
+| Bias after the sum | 75.57 / — | NVIDIA diagnostic |
+| GEMM on odd inputs | 61.27 / 173.54 | First suite after the fix |
+| Kernel cache | 65.76 / 181.46 | Still experimental |
+| Repeat after LSTM fix | 63.08 / 201.15 | YOLO does not use LSTM |
+| 20-run suite A1, A2 | 67.01 / 185.07; 67.90 / 199.78 | WebGPU 81.24 / 320.02 and 95.70 / 324.93 |
+| Release, before weight cache | 67.28 / 186.00 | 20 inferences |
+| Release, after cache | 66.73 / 186.55 | FP32 control |
+| ABBA Release K=8 | 66.90 / 190.83; 99.33 / 200.10 | WebGPU 82.17 / 326.18 and 81.21 / 336.66 |
+| K=8, 16, 32 | 74.05 / 185.56; 66.00 / 189.54; 64.77 / 242.84 | 5 inferences per test |
+| K=16, 8 | 62.55 / 199.73; 109.24 / 188.59 | K=32 regressed on the Iris |
+| ABBA Release K=16 RTX and K=8 Iris | 91.57 / 191.28; 69.16 / 189.07 | Short run, high variance |
+| 20+100 protocol, K=8 | 74.05 / 171.30 | WebGPU 83.75 / 279.62; [current comparison](yolo-performance.en.md) |
+
+### OCR and INT8
+
+Diagnostics exposed intermediates in temporary copies of the models. A
+rounding difference in AveragePool changed later quantization. The column sum
+order, blocked accumulations, bias application and residue-corrected FMA
+division were adjusted. Benchmarks with numeric error do not count as gains.
+
+| Stage | Vertical FP32 | Vertical INT8 | YOLO INT8 |
+|---|---:|---:|---:|
+| Before the final Intel fix | 40.81 / 79.28 | 46.97 / 91.90 | 121.29 / failed |
+| Q/DQ and cache | 54.32 / 81.46 | 55.99 / 86.80 | 167.80 / 329.44 |
+| Parallel LSTM projections | 37.38 / 78.91 | 42.96 / 75.64 | 137.06 / 318.79 |
+| No DQ duplication, 20 measurements | 36.89 / 67.69 | 46.05 / 81.13 | 135.95 / 316.68 |
+| Release without weight cache | 37.90 / 71.93 | 41.27 / 91.56 | 190.47 / 328.57 |
+| Release with weight cache | 36.23 / 67.39 | 37.28 / 67.27 | 114.33 / 360.43 |
+
+On the horizontal model, the Release measured 36.10 / 67.02 in FP32 and
+38.54 / 77.49 in INT8 before the cache. Afterwards: 40.51 / 68.30 and
+37.42 / 70.55. The cache removes 284 dispatches from YOLO INT8 and 72 from
+each OCR INT8. On the Iris, YOLO INT8 got slower in that comparison; latency
+gains cannot be inferred from fewer commands alone. To repeat with lower
+memory use: `OPENCL_EP_DECODE_ONCE=0` and `benchmark_assets.ps1 -OnlyInt8`.
+
+The kernel count dropped from 1,780 to 1,382 in quantized YOLO. The OCR
+profile went from 839 to 841 FP32 kernels with two LSTM preparations, and
+from 1,020 to 990 in INT8 after removing DQ duplication. Command count alone
+does not determine latency.
+
+### K=16 tile fault on NVIDIA
+
+With K=16 on the RTX, the read failed after 300 warmed inferences
+(`OpenCL resident download failed: -5`). The Windows log recorded
+`Graphics SM Warp Exception ... Illegal Instruction Encoding` in
+`nvlddmkm`. The tile was reverted to K=8 and the 800-inference protocol
+passed. [Incomplete output](guide-k16-incomplete.txt) preserved; cause not
+isolated between tile, driver and load.
+
+### Archive from before resident mode
+
+- [First plugin](archive/first-plugin.md)
+- [Historical operator, test and staging report](archive/host-staging.md)
+- [Chart of the first iterations](archive/yolo-performance-history.svg)

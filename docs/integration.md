@@ -1,0 +1,82 @@
+# Integração e memória
+
+[English version](integration.en.md)
+
+[Início](../README.md) · [Modelos](models.md) · [Medições](yolo-performance.md)
+
+## Contrato de uma sessão
+
+1. Defina `OPENCL_EP_RESIDENT=1` **antes** de registrar a DLL. A factory lê
+   essa opção na criação. Inicialize a API ORT 1.32.0 e registre a biblioteca.
+2. Em `env.GetEpDevices()`, escolha um `OpenCLExecutionProvider` com o
+   `VendorId()` desejado. O plugin aceita apenas GPUs OpenCL e requer
+   correspondência inequívoca com o hardware ORT. A configuração validada
+   tem uma GPU por fabricante. A factory rejeita uma lista com mais de uma GPU.
+3. Configure a sessão conforme o trecho abaixo. `selected` é o `Ort::ConstEpDevice`
+   selecionado. O runner completo está em [gpu_baseline_smoke.cpp](../tests/gpu_baseline_smoke.cpp).
+
+```cpp
+Ort::SessionOptions options;
+options.DisableMemPattern();
+options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+options.AddConfigEntry("session.disable_quant_qdq", "1");
+options.AddConfigEntry("session.disable_qdq_constant_folding", "1");
+if (ocr) {
+  Ort::ThrowOnError(Ort::GetApi().AddFreeDimensionOverrideByName(options, "batch", 1));
+  options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+} else {
+  options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+}
+options.AppendExecutionProvider_V2(env, {selected},
+    std::unordered_map<std::string, std::string>{});
+Ort::Session session(env, model_path.c_str(), options);
+```
+
+`DisableMemPattern()` é obrigatório: o ORT pode tentar gerar endereços com
+offset na segunda inferência. Um `cl_mem` é um handle opaco, não um endereço
+linear. As duas opções Q/DQ evitam duplicação de nós e preservam a dequantização
+dos pesos no EP. Não habilite limpeza que elimine o arredondamento de Q/DQ.
+
+## Caminho dos dados
+
+`ResidentAllocator` obtém buffers do contexto da GPU. `ResidentTransfer`
+copia os tensores de fronteira e confere tipo, forma, dispositivo e capacidade.
+Os kernels reutilizam os buffers registrados. A fila in-order ordena as
+dependências e a leitura final espera os resultados. O pool de temporários
+retém até 256 MiB por dispositivo. Os programas são cacheados por fonte e GPU.
+Uma sessão não usa os buffers da outra GPU. O runtime compartilha cache e
+mutex; os números publicados são de sessões sequenciais.
+
+O host ainda cuida do ORT, preparação de entradas, compilação, submissão e
+sincronização. O perfil aquecido exclui uploads de inicializadores na
+inicialização. O tempo da chamada de leitura inclui espera pelos kernels.
+
+`OPENCL_EP_POOL_MB` define, antes da primeira alocação, o orçamento em MiB
+por GPU para buffers livres e constantes do caminho legado, juntos (padrão:
+256; zero desliga a retenção). Use um inteiro decimal não negativo. O limite
+não inclui ativações vivas ou pesos residentes da sessão. O runtime rejeita
+alocações individuais acima de `CL_DEVICE_MAX_MEM_ALLOC_SIZE`.
+
+## Diagnóstico
+
+| Sintoma | Verificação |
+|---|---|
+| DLL não carregada | Verifique arquitetura x64, `PATH`, runtime MinGW e ICD OpenCL. |
+| Nenhuma GPU selecionada | Compare o probe com os `EpDevice`s do ORT e o vendor hexadecimal. |
+| Falha na segunda execução | Confirme `DisableMemPattern()` e o uso de buffers registrados. |
+| Fallback proibido na criação | `OPENCL_EP_TRACE=1` informa nós rejeitados e pares Q/DQ fundidos. Confira batch e otimização. |
+| Contadores zerados | Defina `OPENCL_EP_PROFILE=1` antes da primeira fila no processo. |
+| INT8 diverge | Confira a referência, o grafo Q/DQ e o arredondamento. Não aumente a tolerância para mascarar falhas. |
+
+`OPENCL_EP_DECODE_ONCE=0` desativa o cache de pesos dequantizados.
+`OPENCL_EP_TILE_K=8`, `16` ou `32` controla a profundidade do tile de GEMM.
+O padrão é 8. K=16 na NVIDIA encurtou rodadas curtas, mas falhou numa rodada
+longa com exceção do driver; permanece experimental (ver [guia](guide.md)).
+O valor volta a 8 se a dimensão não for divisível pela profundidade escolhida.
+
+Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
+`s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.
+`OPENCL_EP_SPATIAL=0` desliga a especialização 3×3. As opções antigas
+`OPENCL_EP_FLAT`, `OPENCL_EP_CONV_CHANNEL_TILE`, `OPENCL_EP_KERNEL_CACHE`,
+`OPENCL_EP_ELEMENTWISE_FASTPATH`, `OPENCL_EP_PINNED_HOST_BUFFERS` e
+`OPENCL_EP_ASYNC_UPLOADS` são experimentais. Use um processo novo por configuração.

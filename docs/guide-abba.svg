@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="495">
+<rect width="100%" height="100%" fill="white"/>
+<g font-family="Segoe UI,sans-serif" font-size="15" fill="#233044">
+<text x="22" y="32" font-size="21">YOLO FP32 · ORT 1.32.0 · 20 aquecimentos + 100 medições por bloco</text>
+<text x="22" y="60">Latência em ms · barra até p50, linha até p95 e ponto no p99</text>
+<text x="785" y="60">p50 / p95 / p99</text>
+<g transform="translate(220 90)"><text x="-198" y="5">A1 · OpenCL · RTX 3050</text><rect y="-9" width="122.43" height="18" fill="#00766c"/><path d="M122.43 0H140.48m0 -6v12" stroke="#00766c" stroke-width="2"/><circle cx="147.01" r="3" fill="#00766c"/><text x="565" y="5">72.79 / 83.52 / 87.40</text></g>
+<g transform="translate(220 142)"><text x="-198" y="5">A1 · OpenCL · Iris Xe</text><rect y="-9" width="282.61" height="18" fill="#00766c"/><path d="M282.61 0H291.80m0 -6v12" stroke="#00766c" stroke-width="2"/><circle cx="296.15" r="3" fill="#00766c"/><text x="565" y="5">168.02 / 173.49 / 176.07</text></g>
+<g transform="translate(220 194)"><text x="-198" y="5">B1 · WebGPU · RTX 3050</text><rect y="-9" width="142.61" height="18" fill="#3b5bbd"/><path d="M142.61 0H166.52m0 -6v12" stroke="#3b5bbd" stroke-width="2"/><circle cx="172.11" r="3" fill="#3b5bbd"/><text x="565" y="5">84.79 / 99.00 / 102.32</text></g>
+<g transform="translate(220 246)"><text x="-198" y="5">B1 · WebGPU · Iris Xe</text><rect y="-9" width="465.97" height="18" fill="#3b5bbd"/><path d="M465.97 0H541.63m0 -6v12" stroke="#3b5bbd" stroke-width="2"/><circle cx="550.00" r="3" fill="#3b5bbd"/><text x="565" y="5">277.04 / 322.02 / 327.00</text></g>
+<g transform="translate(220 298)"><text x="-198" y="5">B2 · WebGPU · RTX 3050</text><rect y="-9" width="138.00" height="18" fill="#3b5bbd"/><path d="M138.00 0H150.38m0 -6v12" stroke="#3b5bbd" stroke-width="2"/><circle cx="152.60" r="3" fill="#3b5bbd"/><text x="565" y="5">82.05 / 89.41 / 90.73</text></g>
+<g transform="translate(220 350)"><text x="-198" y="5">B2 · WebGPU · Iris Xe</text><rect y="-9" width="463.09" height="18" fill="#3b5bbd"/><path d="M463.09 0H481.83m0 -6v12" stroke="#3b5bbd" stroke-width="2"/><circle cx="486.74" r="3" fill="#3b5bbd"/><text x="565" y="5">275.33 / 286.47 / 289.39</text></g>
+<g transform="translate(220 402)"><text x="-198" y="5">A2 · OpenCL · RTX 3050</text><rect y="-9" width="124.51" height="18" fill="#00766c"/><path d="M124.51 0H129.69m0 -6v12" stroke="#00766c" stroke-width="2"/><circle cx="133.03" r="3" fill="#00766c"/><text x="565" y="5">74.03 / 77.11 / 79.09</text></g>
+<g transform="translate(220 454)"><text x="-198" y="5">A2 · OpenCL · Iris Xe</text><rect y="-9" width="292.06" height="18" fill="#00766c"/><path d="M292.06 0H303.03m0 -6v12" stroke="#00766c" stroke-width="2"/><circle cx="306.63" r="3" fill="#00766c"/><text x="565" y="5">173.64 / 180.17 / 182.30</text></g>
+</g></svg>

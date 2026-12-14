@@ -1,0 +1,243 @@
+#pragma once
+
+#include "onnxruntime_cxx_api.h"
+#include "opencl_ep/opencl_runtime.h"
+#include <algorithm>
+#include <memory>
+#include <sstream>
+#include <unordered_map>
+
+namespace opencl_ep {
+// Static, single-output kernels. Input slots refer to distinct partition inputs;
+// repeated initializers (notably initial_h and initial_c) share one slot.
+struct ResidentOp {
+  std::string source;
+  std::string prepare;
+  std::vector<size_t> slots;
+  std::vector<int64_t> shape;
+  size_t global{}, local{};
+
+  void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
+    if (ctx.GetOutputCount() != 1) throw std::runtime_error("Expected one live output");
+    std::vector<cl_mem> args;
+    for (auto slot : slots) {
+      if (slot >= ctx.GetInputCount()) throw std::runtime_error("Missing resident input");
+      args.push_back(static_cast<cl_mem>(const_cast<void*>(ctx.GetInput(slot).GetTensorRawData())));
+    }
+    std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> workspace(nullptr,release_resident_buffer);
+    if (!prepare.empty()) {
+      constexpr size_t vectors=2048*(26+64);
+      workspace.reset(allocate_resident_buffer(device,vectors*sizeof(cl_float4)));
+      dispatch_resident(device,prepare,{args[0],args[1],args[2],workspace.get()},vectors,0);
+      args.push_back(workspace.get());
+    }
+    auto output = ctx.GetOutput(0, shape);
+    args.push_back(static_cast<cl_mem>(output.GetTensorMutableRawData()));
+    dispatch_resident(device, source, args, global, local);
+  }
+};
+
+template<class T>
+T attribute(const Ort::ConstNode& n, const char* name, T fallback) {
+  for (auto& a : n.GetAttributes())
+    if (a.GetName() == name) Ort::ThrowOnError(a.GetValue(fallback));
+  return fallback;
+}
+
+inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=false) {
+  using Shape = std::vector<int64_t>;
+  const auto op = n.GetOperatorType();
+  // Schema revisions resolved by ONNX for the tested opsets 17 and 18.
+  static const std::unordered_map<std::string, int> supported{
+      {"Relu",14},{"Tanh",13},{"GlobalAveragePool",1},{"Squeeze",13},
+      {"Gemm",13},{"MatMul",13},{"GridSample",16},{"LSTM",14},{"ArgMax",13},
+      {"OneHot",11},{"Cast",13},{"QuantizeLinear",13},{"DequantizeLinear",13}};
+  const auto schema = supported.find(op);
+  if (schema == supported.end() || n.GetSinceVersion()!=schema->second ||
+      (!n.GetDomain().empty() && n.GetDomain() != "ai.onnx")) return {};
+  const auto in = n.GetInputs(), out = n.GetOutputs();
+  if (in.empty() || out.empty() || in[0]==nullptr || out[0]==nullptr) return {};
+  const auto shape = [](const Ort::ConstValueInfo& v) {
+    return v.TypeInfo().GetTensorTypeAndShapeInfo().GetShape();
+  };
+  const auto type = [](const Ort::ConstValueInfo& v) {
+    return v.TypeInfo().GetTensorTypeAndShapeInfo().GetElementType();
+  };
+  constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  constexpr auto i64 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+  ResidentOp plan;
+  plan.shape = shape(out[0]);
+  plan.global = 1;
+  for (auto d : plan.shape) {
+    if (d <= 0 || plan.global > size_t(INT32_MAX / d)) return {};
+    plan.global *= d;
+  }
+  const auto x = shape(in[0]);
+  size_t input_count=1;
+  for (auto d : x) {
+    if (d<=0 || input_count>size_t(INT32_MAX/d)) return {};
+    input_count*=d;
+  }
+  const auto integer = [&](const char* key, int64_t def) { return attribute(n,key,def); };
+  const auto text = [&](const char* key) { return attribute(n,key,std::string{}); };
+  std::ostringstream body;
+  std::string args = "__global const float* x,";
+  std::string result = "float";
+  plan.slots = {0};
+  if (op=="QuantizeLinear" || op=="DequantizeLinear") {
+    const bool quant = op=="QuantizeLinear";
+    if (in.size()!=3 || in[2]==nullptr || type(in[1])!=fp || shape(in[1])!=shape(in[2]) ||
+        (quant ? type(in[0])!=fp || type(out[0])!=type(in[2]) :
+                 type(out[0])!=fp || type(in[0])!=type(in[2])) ||
+        x!=plan.shape || integer("block_size",0)!=0) return {};
+    const auto z = type(in[2]);
+    if (z!=ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 && z!=ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 &&
+        (quant || z!=ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)) return {};
+    const std::string t = z==ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8?"uchar":
+                          z==ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8?"char":"int";
+    const auto scale = shape(in[1]);
+    if (scale.empty()) body << "uint j=0;";
+    else if (scale.size()==1 && integer("axis",1)==0 && !x.empty() && scale[0]==x[0])
+      body << "uint j=i/" << plan.global/x[0] << ";";
+    else return {};
+    plan.slots={0,1,2};
+    args="__global const "+(quant?std::string("float"):t)+"* x,__global const float* s,__global const "+t+"* z,";
+    if (quant) {
+      if (!requantize) result=t;
+      body << "float q=quotient(x[i],s[j]);int v=convert_" << t << "_sat_rte(rint(q)+(float)z[j]);"
+           << (requantize ? "y[i]=(float)(v-z[j])*s[j];" : "y[i]=v;");
+    } else body << "y[i]=(float)((long)x[i]-(long)z[j])*s[j];";
+  } else if (op == "OneHot") {
+    if (in.size()!=3 || !in[1].IsConstantInitializer() ||
+        type(in[0])!=i64 || type(in[1])!=i64 || type(in[2])!=i64 ||
+        x!=Shape{1} || shape(in[2])!=Shape{2} || integer("axis",-1)!=-1 ||
+        plan.shape.size()!=2 || plan.shape[0]!=1 || type(out[0])!=i64) return {};
+    args = "__global const long* x,__global const long* values,";
+    plan.slots = {0,2};
+    result = "long";
+    body << "long j=x[0];if(j<0)j+=" << plan.global << ";y[i]=values[j==i];";
+  } else if (op == "Cast") {
+    if (type(in[0])!=i64 || type(out[0])!=fp) return {};
+    args = "__global const long* x,";
+    body << "y[i]=(float)x[i];";
+  } else if (op == "ArgMax") {
+    if (type(in[0])!=fp || x.size()!=2 || x[1]<=0 || integer("axis",0)!=1 ||
+        integer("select_last_index",0)!=0 || plan.global!=size_t(x[0])) return {};
+    result = "long";
+    body << "uint N=" << x[1] << ",best=0;for(uint j=1;j<N;++j)"
+            "if(x[i*N+j]>x[i*N+best])best=j;y[i]=best;";
+  } else if (type(in[0])!=fp || type(out[0])!=fp) return {};
+  else if (op=="Relu") body << "y[i]=fmax(0.0f,x[i]);";
+  else if (op=="Tanh") body << "y[i]=tanh(x[i]);";
+  else if (op=="Squeeze") {
+    if (input_count!=plan.global || (in.size()>1 && !in[1].IsConstantInitializer())) return {};
+    body << "y[i]=x[i];";
+  } else if (op=="GlobalAveragePool") {
+    if (x.size()!=4 || plan.shape!=Shape{x[0],x[1],1,1}) return {};
+    body << "uint N=" << x[2]*x[3] << ";float4 a=0.f;uint j=0;"
+            "for(;j+4<=N;j+=4)a+=vload4(0,x+i*N+j);"
+            "float s=(a.x+a.z)+(a.y+a.w);for(;j<N;++j)s+=x[i*N+j];y[i]=quotient(s,(float)N);";
+  } else if (op=="Gemm" || op=="MatMul") {
+    const bool bias = op=="Gemm";
+    if (in.size()!=(bias?3u:2u) || type(in[1])!=fp || integer("transA",0) ||
+        attribute(n,"alpha",1.f)!=1.f || attribute(n,"beta",1.f)!=1.f) return {};
+    const auto w = shape(in[1]);
+    const auto matrix = [](const Shape& s) { return s.size()==2 || (s.size()==3 && s[0]==1); };
+    if (!matrix(x) || !matrix(w) || !matrix(plan.shape) ||
+        in[0].GetName()==in[1].GetName()) return {};
+    const auto N = plan.shape.back(), K = x.back();
+    const bool trans = integer("transB",0)!=0;
+    if (w.back()!=(trans?K:N) || w[w.size()-2]!=(trans?N:K) ||
+        K>INT32_MAX/N || plan.shape[plan.shape.size()-2]!=x[x.size()-2]) return {};
+    args += "__global const float* w,";
+    plan.slots.push_back(1);
+    if (bias) {
+      if (in[2]==nullptr || shape(in[2])!=Shape{N} || type(in[2])!=fp) return {};
+      args += "__global const float* b,";
+      plan.slots.push_back(2);
+    }
+    body << "uint N=" << N << ",K=" << K << ",r=i/N,c=i%N;float s=0;";
+    if (bias) body << "s=b[c];";
+    body << "for(uint k=0;k<K;k+=256){float part=0.f;"
+            "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
+         << (trans?"c*K+j":"j*N+c") << "],part);s+=part;}y[i]=s;";
+  } else if (op=="GridSample") {
+    if (x!=Shape{1,1,32,100} || in.size()!=2 || type(in[1])!=fp || shape(in[1])!=Shape{1,32,100,2} ||
+        text("padding_mode")!="border" || text("mode")!="bilinear" || integer("align_corners",0)!=1) return {};
+    args += "__global const float* g,";
+    plan.slots.push_back(1);
+    body << R"(
+      float u=clamp((g[2*i]+1.f)*49.5f,0.f,99.f),v=clamp((g[2*i+1]+1.f)*15.5f,0.f,31.f);
+      int a=(int)u,b=(int)v,c=min(99,a+1),d=min(31,b+1);
+      y[i]=mix(mix(x[b*100+a],x[b*100+c],u-a),mix(x[d*100+a],x[d*100+c],u-a),v-b);
+    )";
+  } else if (op=="LSTM") {
+    // ONNX IOFC order, one synchronized workgroup per direction.
+    if (x.size()!=3 || x[0]!=26 || x[1]!=1 || (x[2]!=512 && x[2]!=256) ||
+        text("direction")!="bidirectional" || integer("hidden_size",0)!=256 ||
+        integer("layout",0) || integer("input_forget",0) || in.size()<6 || in.size()>7 ||
+        in[3]==nullptr || shape(in[1])!=Shape{2,1024,x[2]} || shape(in[2])!=Shape{2,1024,256} ||
+        shape(in[3])!=Shape{2,2048} || plan.shape!=Shape{26,2,1,256}) return {};
+    for (auto& a : n.GetAttributes())
+      if (a.GetName()=="clip" || a.GetName()=="activations") return {};
+    for (size_t j=1;j<out.size();++j)
+      if (out[j]!=nullptr && !out[j].GetConsumers().empty()) return {};
+    size_t h=in.size()-2;
+    if (h==5 && in[4]!=nullptr && !in[4].GetName().empty()) return {};
+    if (in[h]==nullptr || in[h+1]==nullptr || shape(in[h])!=Shape{2,1,256} ||
+        shape(in[h+1])!=Shape{2,1,256}) return {};
+    args += "__global const float* w,__global const float* r,__global const float* b,"
+            "__global const float* h0,__global const float* c0,";
+    plan.slots={0,1,2,3,4,in[h].GetName()==in[h+1].GetName()?4u:5u};
+    plan.global=512;
+    plan.local=256;
+    // Compute all input projections in parallel, and pack recurrent weights
+    // so adjacent hidden units read adjacent float4s during the serial steps.
+    args += "__global const float4* packed,";
+    plan.prepare=R"(
+      __kernel void apply(__global const float* x,__global const float* w,
+                          __global const float* r,__global float4* packed){
+        uint i=get_global_id(0),q=i%2048,t=i/2048;
+        if(t>=26){packed[i]=vload4(t-26,r+q*256);return;}
+        const uint K=)"+std::to_string(x[2])+R"(;
+        float4 a=0.f;
+        for(uint k=0;k<K;k+=4)a=fma(vload4(0,x+t*K+k),vload4(0,w+q*K+k),a);
+        packed[i]=a;
+      })";
+    body << R"(
+      uint d=i/256,j=i%256;
+      __local float h[256];
+      float cell=c0[i];h[j]=h0[i];
+      for(uint step=0;step<26;++step){
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint t=d?25-step:step;
+        float gate[4];
+        for(uint g=0;g<4;++g){
+          uint q=d*1024+g*256+j;
+          float4 a=packed[t*2048+q],z=0.f;
+          for(uint k=0;k<64;++k)z=fma(vload4(k,h),packed[(k+26)*2048+q],z);
+          float v=dot(a+z,(float4)(1.f))+b[d*1024+q]+b[d*1024+q+1024];
+          gate[g]=g==3?tanh(v):1.f/(1.f+exp(-v));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        cell=cell*gate[2]+gate[0]*gate[3];
+        h[j]=gate[1]*tanh(cell);y[t*512+i]=h[j];
+      }
+    )";
+  } else return {};
+  plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
+      "* y){uint i=get_global_id(0);"+body.str()+"}";
+  if (op=="QuantizeLinear" || op=="GlobalAveragePool") {
+    // Correct reciprocal rounding on devices without correctly-rounded divide.
+    plan.source=R"(
+      inline float quotient(float x,float d){
+        float inv=1.f/d,q=x*inv;
+        if(!isfinite(q))return x/d;
+        q=fma(fma(-q,d,x),inv,q);
+        return fma(fma(-q,d,x),inv,q);
+      }
+    )"+plan.source;
+  }
+  return plan;
+}
+} // namespace opencl_ep

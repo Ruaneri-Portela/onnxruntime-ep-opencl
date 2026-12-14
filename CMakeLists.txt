@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.20)
+project(onnxruntime_ep_opencl VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime 1.32.0 SDK root")
+if(NOT EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_ep_c_api.h")
+  message(FATAL_ERROR
+    "Set ONNXRUNTIME_ROOT to an ONNX Runtime SDK containing onnxruntime_ep_c_api.h")
+endif()
+
+file(STRINGS "${ONNXRUNTIME_ROOT}/VERSION_NUMBER" ORT_SDK_VERSION LIMIT_COUNT 1)
+if(NOT ORT_SDK_VERSION STREQUAL "1.32.0")
+  message(FATAL_ERROR "Expected ORT SDK 1.32.0, found '${ORT_SDK_VERSION}'")
+endif()
+
+find_package(OpenCL REQUIRED)
+
+add_library(opencl_ep_runtime STATIC src/runtime/opencl_runtime.cpp)
+target_include_directories(opencl_ep_runtime PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(opencl_ep_runtime PUBLIC OpenCL::OpenCL)
+target_compile_options(opencl_ep_runtime PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>)
+
+add_library(onnxruntime_providers_opencl SHARED src/ep/opencl_ep.cpp)
+target_include_directories(onnxruntime_providers_opencl PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${ONNXRUNTIME_ROOT}/include")
+target_link_libraries(onnxruntime_providers_opencl PRIVATE opencl_ep_runtime)
+target_compile_options(onnxruntime_providers_opencl PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>)
+set_target_properties(onnxruntime_providers_opencl PROPERTIES
+  OUTPUT_NAME onnxruntime_providers_opencl
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN YES)
+add_executable(opencl_ep_probe src/probe_main.cpp)
+target_include_directories(opencl_ep_probe PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(opencl_ep_probe PRIVATE opencl_ep_runtime)
+install(TARGETS onnxruntime_providers_opencl opencl_ep_probe
+  RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+
+add_executable(resident_chain_smoke tests/resident_chain_smoke.cpp)
+target_link_libraries(resident_chain_smoke PRIVATE opencl_ep_runtime)
+
+add_executable(resident_allocator_smoke tests/resident_allocator_smoke.cpp)
+target_include_directories(resident_allocator_smoke PRIVATE
+  "${ONNXRUNTIME_ROOT}/include")
+target_link_libraries(resident_allocator_smoke PRIVATE opencl_ep_runtime)
+
+if(WIN32)
+  add_executable(resident_transfer_smoke tests/resident_transfer_smoke.cpp)
+  target_include_directories(resident_transfer_smoke PRIVATE
+    "${ONNXRUNTIME_ROOT}/include")
+  target_link_libraries(resident_transfer_smoke PRIVATE opencl_ep_runtime)
+  add_executable(ep_registration_smoke tests/ep_registration_smoke.cpp)
+  target_include_directories(ep_registration_smoke PRIVATE
+    "${ONNXRUNTIME_ROOT}/include")
+  add_executable(ep_provider_probe tests/ep_provider_probe.cpp)
+  target_include_directories(ep_provider_probe PRIVATE
+    "${ONNXRUNTIME_ROOT}/include")
+  add_executable(gpu_baseline_smoke tests/gpu_baseline_smoke.cpp)
+  target_include_directories(gpu_baseline_smoke PRIVATE
+    "${ONNXRUNTIME_ROOT}/include")
+endif()

@@ -1,0 +1,2304 @@
+#include "opencl_ep/opencl_runtime.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <initializer_list>
+#include <stdexcept>
+#include <limits>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
+
+namespace opencl_ep {
+namespace {
+
+std::string platform_string(cl_platform_id platform, cl_platform_info key) {
+  std::size_t size = 0;
+  if (clGetPlatformInfo(platform, key, 0, nullptr, &size) != CL_SUCCESS ||
+      size == 0) {
+    return {};
+  }
+  std::string value(size, '\0');
+  if (clGetPlatformInfo(platform, key, size, value.data(), nullptr) !=
+      CL_SUCCESS) {
+    return {};
+  }
+  if (!value.empty() && value.back() == '\0') {
+    value.pop_back();
+  }
+  return value;
+}
+
+std::string device_string(cl_device_id device, cl_device_info key) {
+  std::size_t size = 0;
+  if (clGetDeviceInfo(device, key, 0, nullptr, &size) != CL_SUCCESS ||
+      size == 0) {
+    return {};
+  }
+  std::string value(size, '\0');
+  if (clGetDeviceInfo(device, key, size, value.data(), nullptr) != CL_SUCCESS) {
+    return {};
+  }
+  if (!value.empty() && value.back() == '\0') {
+    value.pop_back();
+  }
+  return value;
+}
+
+template <typename T>
+T device_value(cl_device_id device, cl_device_info key) {
+  T value{};
+  if (clGetDeviceInfo(device, key, sizeof(value), &value, nullptr) !=
+      CL_SUCCESS) {
+    return {};
+  }
+  return value;
+}
+
+uint64_t event_duration_ns(cl_event event) {
+  cl_ulong start = 0;
+  cl_ulong end = 0;
+  if (event == nullptr ||
+      clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START, sizeof(start),
+                              &start, nullptr) != CL_SUCCESS ||
+      clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, sizeof(end),
+                              &end, nullptr) != CL_SUCCESS ||
+      end < start) {
+    return 0;
+  }
+  return static_cast<uint64_t>(end - start);
+}
+
+struct CachedDeviceRuntime {
+  cl_context context{};
+  cl_command_queue queue{};
+  cl_uint vendor_id{};
+  ConvProfileStats conv_profile{};
+  DeviceProfileStats profile{};
+  std::vector<std::pair<cl_event, uint64_t>> pending_kernel_events;
+  std::vector<cl_event> pending_upload_events;
+  bool async_uploads{};
+  bool profiling_enabled{};
+  bool kernel_cache_enabled{};
+  bool host_pinned_buffers{};
+  std::unordered_map<std::string, cl_kernel> kernels;
+  std::unordered_map<std::string, cl_program> programs;
+  std::unordered_map<std::size_t, std::vector<cl_mem>> free_buffers;
+  std::unordered_map<std::string, cl_mem> constant_buffers;
+  std::size_t pooled_bytes{};
+  std::size_t constant_bytes{};
+
+  cl_ulong max_allocation{};
+  std::size_t pool_limit = 256U * 1024U * 1024U;
+
+  explicit CachedDeviceRuntime(cl_device_id device)
+      : max_allocation(device_value<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE)) {
+    if (!max_allocation) throw std::runtime_error("Cannot determine OpenCL allocation limit");
+    if (const char* setting = std::getenv("OPENCL_EP_POOL_MB")) {
+      const char* end = setting + std::strlen(setting);
+      std::size_t mb{};
+      const auto result = std::from_chars(setting, end, mb);
+      constexpr std::size_t mib = 1024U * 1024U;
+      if (result.ec != std::errc{} || result.ptr != end ||
+          mb > std::numeric_limits<std::size_t>::max() / mib)
+        throw std::invalid_argument("OPENCL_EP_POOL_MB must be a nonnegative integer in MiB");
+      pool_limit = mb * mib;
+    }
+  }
+
+  ~CachedDeviceRuntime() {
+    for (const auto& pending : pending_kernel_events) {
+      clReleaseEvent(pending.first);
+    }
+    for (const auto event : pending_upload_events) clReleaseEvent(event);
+    for (const auto& entry : kernels) clReleaseKernel(entry.second);
+    for (const auto& entry : free_buffers) {
+      for (const auto buffer : entry.second) clReleaseMemObject(buffer);
+    }
+    for (const auto& entry : constant_buffers) clReleaseMemObject(entry.second);
+    for (const auto& entry : programs) clReleaseProgram(entry.second);
+    if (queue) clReleaseCommandQueue(queue);
+    if (context) clReleaseContext(context);
+  }
+
+  // Only live allocations from this context may be borrowed by an ORT kernel.
+  std::unordered_map<cl_mem, std::size_t> resident_sizes;
+
+  cl_mem tensor_buffer(const DeviceInfo& device, const void* data,
+                       std::size_t bytes, cl_int* status) {
+    if (!device.resident) return acquire_buffer(bytes, status);
+    auto handle = static_cast<cl_mem>(const_cast<void*>(data));
+    auto it = resident_sizes.find(handle);
+    if (it == resident_sizes.end() || it->second < bytes) {
+      *status = CL_INVALID_MEM_OBJECT;
+      return nullptr;
+    }
+    return handle;
+  }
+
+  cl_mem acquire_buffer(std::size_t bytes, cl_int* status) {
+    if (!bytes || bytes > max_allocation) {
+      *status = CL_INVALID_BUFFER_SIZE;
+      return nullptr;
+    }
+    auto found = free_buffers.find(bytes);
+    if (found != free_buffers.end() && !found->second.empty()) {
+      const cl_mem buffer = found->second.back();
+      found->second.pop_back();
+      pooled_bytes -= bytes;
+      if (found->second.empty()) free_buffers.erase(found);
+      *status = CL_SUCCESS;
+      return buffer;
+    }
+    const cl_mem_flags flags =
+        CL_MEM_READ_WRITE |
+        (host_pinned_buffers ? CL_MEM_ALLOC_HOST_PTR : 0);
+    return clCreateBuffer(context, flags, bytes, nullptr, status);
+  }
+
+  cl_kernel kernel_for(cl_program program, const std::string& source,
+                       const char* name, cl_int* status) {
+    if (!kernel_cache_enabled) return clCreateKernel(program, name, status);
+    std::string key = name;
+    key.push_back('\0');
+    key += source;
+    const auto found = kernels.find(key);
+    if (found != kernels.end()) {
+      *status = clRetainKernel(found->second);
+      return *status == CL_SUCCESS ? found->second : nullptr;
+    }
+    cl_kernel kernel = clCreateKernel(program, name, status);
+    if (*status != CL_SUCCESS || kernel == nullptr) return nullptr;
+    try {
+      kernels.emplace(std::move(key), kernel);
+    } catch (...) {
+      clReleaseKernel(kernel);
+      *status = CL_OUT_OF_HOST_MEMORY;
+      return nullptr;
+    }
+    *status = clRetainKernel(kernel);
+    if (*status != CL_SUCCESS) {
+      // The cache retains the original reference and will release it at teardown.
+      return nullptr;
+    }
+    return kernel;
+  }
+
+  void recycle_buffer(cl_mem buffer, std::size_t bytes) noexcept {
+    if (!buffer || resident_sizes.count(buffer)) return;
+    if (bytes > pool_limit - pooled_bytes - constant_bytes) {
+      clReleaseMemObject(buffer);
+      return;
+    }
+    try {
+      free_buffers[bytes].push_back(buffer);
+      pooled_bytes += bytes;
+    } catch (...) {
+      clReleaseMemObject(buffer);
+    }
+  }
+
+  cl_mem constant_buffer(const float* host_data, std::size_t bytes,
+                         cl_int* status, bool* persistent,
+                          bool* recyclable) {
+    if (!bytes || bytes > max_allocation) {
+      *status = CL_INVALID_BUFFER_SIZE;
+      return nullptr;
+    }
+    uint64_t hash = 1469598103934665603ULL;
+    const auto* raw = reinterpret_cast<const unsigned char*>(host_data);
+    for (std::size_t i = 0; i < bytes; ++i) {
+      hash ^= raw[i];
+      hash *= 1099511628211ULL;
+    }
+    const std::string key =
+        std::to_string(bytes) + ":" + std::to_string(hash);
+    const auto found = constant_buffers.find(key);
+    if (found != constant_buffers.end()) {
+      *status = CL_SUCCESS;
+      *persistent = true;
+      *recyclable = false;
+      return found->second;
+    }
+    if (bytes <= pool_limit - pooled_bytes - constant_bytes) {
+      cl_mem buffer =
+          clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, status);
+      if (*status == CL_SUCCESS && buffer != nullptr) {
+        if (!profiling_enabled) {
+          *status = clEnqueueWriteBuffer(queue, buffer, CL_TRUE, 0, bytes,
+                                         host_data, 0, nullptr, nullptr);
+        } else {
+        cl_event upload_event = nullptr;
+        const auto upload_start = std::chrono::steady_clock::now();
+        *status = clEnqueueWriteBuffer(queue, buffer, CL_TRUE, 0, bytes,
+                                       host_data, 0, nullptr, &upload_event);
+        const auto upload_end = std::chrono::steady_clock::now();
+        if (*status == CL_SUCCESS) {
+          ++profile.write_calls;
+          profile.upload_device_ns += event_duration_ns(upload_event);
+          profile.upload_host_ns += static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(upload_end -
+                                                                    upload_start)
+                  .count());
+        }
+        if (upload_event) clReleaseEvent(upload_event);
+        }
+      }
+      if (*status == CL_SUCCESS && buffer != nullptr) {
+        try {
+          constant_buffers.emplace(key, buffer);
+          constant_bytes += bytes;
+          *persistent = true;
+          *recyclable = false;
+          return buffer;
+        } catch (...) {
+          clReleaseMemObject(buffer);
+          *status = CL_OUT_OF_HOST_MEMORY;
+          return nullptr;
+        }
+      }
+      if (buffer) clReleaseMemObject(buffer);
+      return nullptr;
+    }
+    *persistent = false;
+    *recyclable = false;
+    return clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                          bytes, const_cast<float*>(host_data), status);
+  }
+};
+
+void collect_kernel_profiles(CachedDeviceRuntime& runtime) {
+  for (const auto& pending : runtime.pending_kernel_events) {
+    const auto duration = event_duration_ns(pending.first);
+    runtime.profile.kernel_device_ns += duration;
+    if (pending.second) runtime.conv_profile.kernel_device_ns += duration;
+    clReleaseEvent(pending.first);
+  }
+  runtime.pending_kernel_events.clear();
+  for (const auto event : runtime.pending_upload_events) {
+    runtime.profile.upload_device_ns += event_duration_ns(event);
+    clReleaseEvent(event);
+  }
+  runtime.pending_upload_events.clear();
+}
+
+cl_int profiled_write(CachedDeviceRuntime& runtime, cl_mem buffer,
+                      cl_bool blocking, std::size_t offset, std::size_t size,
+                      const void* data, cl_uint wait_count,
+                      const cl_event* wait_list, cl_event* event_out) {
+  if (data == buffer && runtime.resident_sizes.count(buffer)) return CL_SUCCESS;
+  cl_event event = nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  const cl_bool actual_blocking =
+      runtime.async_uploads ? CL_FALSE : blocking;
+  if (!runtime.profiling_enabled) {
+    if (runtime.host_pinned_buffers) {
+      cl_int status = CL_SUCCESS;
+      void* mapped = clEnqueueMapBuffer(
+          runtime.queue, buffer, blocking, CL_MAP_WRITE, offset, size,
+          wait_count, wait_list, nullptr, &status);
+      if (status != CL_SUCCESS) return status;
+      if (mapped == nullptr) return CL_MAP_FAILURE;
+      std::memcpy(mapped, data, size);
+      return clEnqueueUnmapMemObject(runtime.queue, buffer, mapped, 0, nullptr,
+                                     nullptr);
+    }
+    if (event_out) *event_out = nullptr;
+    return clEnqueueWriteBuffer(
+        runtime.queue, buffer, actual_blocking, offset, size, data, wait_count,
+        wait_list, nullptr);
+  }
+  const cl_int status = clEnqueueWriteBuffer(
+      runtime.queue, buffer, actual_blocking, offset, size, data, wait_count,
+      wait_list, &event);
+  if (status == CL_SUCCESS) {
+    ++runtime.profile.write_calls;
+    runtime.profile.upload_host_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+    if (actual_blocking == CL_TRUE || event_out != nullptr) {
+      runtime.profile.upload_device_ns += event_duration_ns(event);
+    } else {
+      try {
+        runtime.pending_upload_events.push_back(event);
+        event = nullptr;
+      } catch (...) {
+        clReleaseEvent(event);
+        throw;
+      }
+    }
+  }
+  if (event_out) *event_out = event;
+  else if (event) clReleaseEvent(event);
+  return status;
+}
+
+cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
+                     cl_bool blocking, std::size_t offset, std::size_t size,
+                     void* data, cl_uint wait_count,
+                     const cl_event* wait_list, cl_event* event_out) {
+  if (data == buffer && runtime.resident_sizes.count(buffer)) return CL_SUCCESS;
+  cl_event event = nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  if (!runtime.profiling_enabled) {
+    if (runtime.host_pinned_buffers) {
+      cl_int status = CL_SUCCESS;
+      void* mapped = clEnqueueMapBuffer(
+          runtime.queue, buffer, blocking, CL_MAP_READ, offset, size,
+          wait_count, wait_list, nullptr, &status);
+      if (status != CL_SUCCESS) return status;
+      if (mapped == nullptr) return CL_MAP_FAILURE;
+      std::memcpy(data, mapped, size);
+      return clEnqueueUnmapMemObject(runtime.queue, buffer, mapped, 0, nullptr,
+                                     nullptr);
+    }
+    if (event_out) *event_out = nullptr;
+    return clEnqueueReadBuffer(runtime.queue, buffer, blocking, offset, size,
+                               data, wait_count, wait_list, nullptr);
+  }
+  const cl_int status = clEnqueueReadBuffer(
+      runtime.queue, buffer, blocking, offset, size, data, wait_count,
+      wait_list, &event);
+  if (status == CL_SUCCESS) {
+    if (blocking == CL_TRUE) collect_kernel_profiles(runtime);
+    ++runtime.profile.read_calls;
+    runtime.profile.download_device_ns += event_duration_ns(event);
+    runtime.profile.download_host_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+  }
+  if (event_out) *event_out = event;
+  else if (event) clReleaseEvent(event);
+  return status;
+}
+
+cl_int profiled_kernel(CachedDeviceRuntime& runtime, cl_kernel kernel,
+                       cl_uint dimensions, const std::size_t* offset,
+                       const std::size_t* global,
+                       const std::size_t* local, cl_uint wait_count,
+                       const cl_event* wait_list, cl_event* event_out) {
+  cl_event event = nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  if (!runtime.profiling_enabled) {
+    if (event_out) *event_out = nullptr;
+    return clEnqueueNDRangeKernel(runtime.queue, kernel, dimensions, offset,
+                                  global, local, wait_count, wait_list,
+                                  nullptr);
+  }
+  const cl_int status = clEnqueueNDRangeKernel(
+      runtime.queue, kernel, dimensions, offset, global, local, wait_count,
+      wait_list, &event);
+  if (status == CL_SUCCESS) {
+    ++runtime.profile.kernel_calls;
+    runtime.profile.kernel_submit_host_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+    if (event_out == nullptr) {
+      try {
+        runtime.pending_kernel_events.emplace_back(event, 0);
+      } catch (...) {
+        clReleaseEvent(event);
+        throw;
+      }
+    }
+  }
+  if (event_out) *event_out = event;
+  return status;
+}
+
+struct RuntimeCache {
+  std::mutex mutex;
+  std::unordered_map<cl_device_id, std::unique_ptr<CachedDeviceRuntime>> devices;
+
+  CachedDeviceRuntime& for_device(const DeviceInfo& device) {
+    const auto found = devices.find(device.device);
+    if (found != devices.end()) return *found->second;
+    {
+      auto runtime = std::make_unique<CachedDeviceRuntime>(device.device);
+      cl_int status = CL_SUCCESS;
+      const char* async_uploads = std::getenv("OPENCL_EP_ASYNC_UPLOADS");
+      const char* profiling = std::getenv("OPENCL_EP_PROFILE");
+      const char* kernel_cache = std::getenv("OPENCL_EP_KERNEL_CACHE");
+      const char* pinned_buffers = std::getenv("OPENCL_EP_PINNED_HOST_BUFFERS");
+      runtime->vendor_id = device.vendor_id;
+      runtime->profiling_enabled =
+          profiling != nullptr && std::string(profiling) == "1";
+      runtime->kernel_cache_enabled =
+          kernel_cache != nullptr && std::string(kernel_cache) == "1";
+      runtime->host_pinned_buffers =
+          pinned_buffers != nullptr && std::string(pinned_buffers) == "1";
+      const std::string async_setting =
+          async_uploads == nullptr ? "" : async_uploads;
+      runtime->async_uploads =
+          async_setting == "1" ||
+          (async_setting == "intel" && device.vendor_id == 0x8086);
+      runtime->context =
+          clCreateContext(nullptr, 1, &device.device, nullptr, nullptr, &status);
+      if (status != CL_SUCCESS || runtime->context == nullptr) {
+        throw std::runtime_error("OpenCL cache: clCreateContext failed");
+      }
+      runtime->queue = clCreateCommandQueue(
+          runtime->context, device.device,
+          runtime->profiling_enabled ? CL_QUEUE_PROFILING_ENABLE : 0, &status);
+      if (status != CL_SUCCESS || runtime->queue == nullptr) {
+        throw std::runtime_error("OpenCL cache: clCreateCommandQueue failed");
+      }
+      return *devices.emplace(device.device, std::move(runtime)).first->second;
+    }
+  }
+
+  cl_program program_for(CachedDeviceRuntime& runtime,
+                         const DeviceInfo& device,
+                         const std::string& source) {
+    const auto found = runtime.programs.find(source);
+    if (found != runtime.programs.end()) return found->second;
+    const char* source_ptr = source.c_str();
+    const std::size_t source_size = source.size();
+    cl_int status = CL_SUCCESS;
+    cl_program program = clCreateProgramWithSource(
+        runtime.context, 1, &source_ptr, &source_size, &status);
+    if (status == CL_SUCCESS && program != nullptr) {
+      const char* options = nullptr;
+      if (source.find("sat_rte") != std::string::npos || source.find("y[i]=s/N") != std::string::npos) {
+        cl_device_fp_config fp{};
+        clGetDeviceInfo(device.device,CL_DEVICE_SINGLE_FP_CONFIG,sizeof(fp),&fp,nullptr);
+        if (fp & CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT)
+          options = "-cl-fp32-correctly-rounded-divide-sqrt";
+      }
+      status = clBuildProgram(program, 1, &device.device, options, nullptr,
+                              nullptr);
+    }
+    if (status != CL_SUCCESS || program == nullptr) {
+      std::string build_log;
+      if (program != nullptr) {
+        std::size_t log_size = 0;
+        clGetProgramBuildInfo(program, device.device, CL_PROGRAM_BUILD_LOG, 0,
+                              nullptr, &log_size);
+        if (log_size != 0) {
+          build_log.resize(log_size);
+          clGetProgramBuildInfo(program, device.device, CL_PROGRAM_BUILD_LOG,
+                                log_size, build_log.data(), nullptr);
+        }
+      }
+      if (program) clReleaseProgram(program);
+      throw std::runtime_error("OpenCL cache: program build failed: " +
+                               build_log);
+    }
+    runtime.programs.emplace(source, program);
+    return program;
+  }
+};
+
+RuntimeCache& runtime_cache() {
+  static RuntimeCache cache;
+  return cache;
+}
+
+}  // namespace
+
+std::vector<DeviceInfo> enumerate_devices() {
+  cl_uint platform_count = 0;
+  const cl_int platform_status =
+      clGetPlatformIDs(0, nullptr, &platform_count);
+  if (platform_count == 0) {
+    return {};
+  }
+  if (platform_status != CL_SUCCESS) {
+    throw std::runtime_error("clGetPlatformIDs failed");
+  }
+
+  std::vector<cl_platform_id> platforms(platform_count);
+  if (clGetPlatformIDs(platform_count, platforms.data(), nullptr) !=
+      CL_SUCCESS) {
+    throw std::runtime_error("Could not enumerate OpenCL platforms");
+  }
+
+  std::vector<DeviceInfo> result;
+  for (const auto platform : platforms) {
+    cl_uint device_count = 0;
+    const cl_int device_status =
+        clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, 0, nullptr, &device_count);
+    if (device_status == CL_DEVICE_NOT_FOUND || device_count == 0) {
+      continue;
+    }
+    if (device_status != CL_SUCCESS) {
+      continue;
+    }
+    std::vector<cl_device_id> devices(device_count);
+    if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, device_count,
+                       devices.data(), nullptr) != CL_SUCCESS) {
+      continue;
+    }
+    for (const auto device : devices) {
+      result.push_back({platform, device,
+                        platform_string(platform, CL_PLATFORM_NAME),
+                        device_string(device, CL_DEVICE_NAME),
+                        device_string(device, CL_DEVICE_VENDOR),
+                        device_value<cl_uint>(device, CL_DEVICE_VENDOR_ID),
+                        device_value<cl_device_type>(device, CL_DEVICE_TYPE),
+                        device_value<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
+                        device_string(device, CL_DEVICE_VERSION),
+                        device_string(device, CL_DEVICE_OPENCL_C_VERSION)});
+    }
+  }
+  return result;
+}
+
+cl_mem allocate_resident_buffer(const DeviceInfo& device, std::size_t bytes) {
+  if (bytes == 0 || (device.type & CL_DEVICE_TYPE_GPU) == 0)
+    throw std::invalid_argument("Resident allocation requires a GPU and nonzero size");
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  cl_int error = CL_SUCCESS;
+  cl_mem buffer = runtime.acquire_buffer(bytes, &error);
+  if (error != CL_SUCCESS || buffer == nullptr)
+    throw std::runtime_error("OpenCL resident buffer allocation failed: " +
+                             std::to_string(error));
+  try {
+    runtime.resident_sizes.emplace(buffer, bytes);
+  } catch (...) {
+    clReleaseMemObject(buffer);
+    throw;
+  }
+  return buffer;
+}
+
+namespace {
+void validate_resident_buffer(const CachedDeviceRuntime& runtime, cl_mem buffer,
+                              const void* host, std::size_t bytes) {
+  if (buffer == nullptr || host == nullptr || bytes == 0 ||
+      !runtime.resident_sizes.count(buffer))
+    throw std::invalid_argument("Invalid resident buffer transfer");
+  cl_context context = nullptr;
+  std::size_t capacity = 0;
+  if (clGetMemObjectInfo(buffer, CL_MEM_CONTEXT, sizeof(context), &context,
+                         nullptr) != CL_SUCCESS ||
+      clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(capacity), &capacity,
+                         nullptr) != CL_SUCCESS ||
+      context != runtime.context || bytes > capacity)
+    throw std::invalid_argument("Resident buffer context or size mismatch");
+}
+}  // namespace
+
+void write_resident_buffer(const DeviceInfo& device, cl_mem buffer,
+                           const void* source, std::size_t bytes) {
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  validate_resident_buffer(runtime, buffer, source, bytes);
+  const auto start = std::chrono::steady_clock::now();
+  cl_event event = nullptr;
+  const cl_int error = clEnqueueWriteBuffer(runtime.queue, buffer, CL_TRUE, 0,
+                           bytes, source, 0, nullptr, runtime.profiling_enabled ? &event : nullptr);
+  if (event) {
+    ++runtime.profile.write_calls;
+    runtime.profile.upload_host_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    runtime.profile.upload_device_ns += event_duration_ns(event);
+    clReleaseEvent(event);
+  }
+  if (error != CL_SUCCESS)
+    throw std::runtime_error("OpenCL resident upload failed: " +
+                             std::to_string(error));
+}
+
+void read_resident_buffer(const DeviceInfo& device, cl_mem buffer,
+                          void* destination, std::size_t bytes) {
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  validate_resident_buffer(runtime, buffer, destination, bytes);
+  const cl_int error = profiled_read(runtime, buffer, CL_TRUE, 0,
+                                     bytes, destination, 0, nullptr, nullptr);
+  if (error != CL_SUCCESS)
+    throw std::runtime_error("OpenCL resident download failed: " +
+                             std::to_string(error));
+  if (runtime.profiling_enabled) collect_kernel_profiles(runtime);
+}
+
+void dispatch_resident(const DeviceInfo& device, const std::string& source,
+                       const std::vector<cl_mem>& buffers, size_t global, size_t local) {
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  for (auto buffer : buffers)
+    if (!runtime.resident_sizes.count(buffer))
+      throw std::invalid_argument("Unregistered OpenCL tensor handle");
+  const auto program = cache.program_for(runtime, device, source);
+  cl_int error = CL_SUCCESS;
+  auto kernel = runtime.kernel_for(program, source, "apply", &error);
+  if (!kernel || error) throw std::runtime_error("Cannot create resident kernel");
+  std::unique_ptr<_cl_kernel, decltype(&clReleaseKernel)> owner(kernel, clReleaseKernel);
+  for (cl_uint i = 0; i < buffers.size() && !error; ++i)
+    error = clSetKernelArg(kernel, i, sizeof(cl_mem), &buffers[i]);
+  if (!error) error = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                     local ? &local : nullptr, 0, nullptr, nullptr);
+  if (error) throw std::runtime_error("Resident kernel failed: " + std::to_string(error));
+}
+
+void execute_resident_add(const DeviceInfo& device, cl_mem lhs, cl_mem rhs,
+                          cl_mem output, std::size_t element_count) {
+  execute_resident_elementwise(device, ElementwiseOp::Add, lhs, rhs, output,
+                               element_count);
+}
+
+void execute_resident_elementwise(const DeviceInfo& device, ElementwiseOp op,
+                                  cl_mem lhs, cl_mem rhs, cl_mem output,
+                                  std::size_t element_count) {
+  if (op != ElementwiseOp::Add && op != ElementwiseOp::Sub &&
+      op != ElementwiseOp::Mul && op != ElementwiseOp::Div &&
+      op != ElementwiseOp::Sigmoid)
+    throw std::invalid_argument("Unsupported resident elementwise operation");
+  if (element_count == 0 ||
+      element_count > std::numeric_limits<std::size_t>::max() / sizeof(float))
+    throw std::invalid_argument("Invalid resident Add tensor size");
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const std::size_t bytes = element_count * sizeof(float);
+  // The validator checks context and bounds; host is a non-null sentinel here.
+  validate_resident_buffer(runtime, lhs, &element_count, bytes);
+  validate_resident_buffer(runtime, rhs, &element_count, bytes);
+  validate_resident_buffer(runtime, output, &element_count, bytes);
+  const std::string source =
+      "__kernel void resident_add(__global const float* a,"
+      "__global const float* b,__global float* y,uint op){size_t i=get_global_id(0);"
+      "float x=a[i],z=b[i];"
+      "if(op==0)y[i]=x+z;else if(op==1)y[i]=x-z;"
+      "else if(op==2)y[i]=x*z;else if(op==3)y[i]=x/z;"
+      "else y[i]=1.0f/(1.0f+exp(-x));}";
+  const cl_program program = cache.program_for(runtime, device, source);
+  cl_int error = CL_SUCCESS;
+  cl_kernel kernel = runtime.kernel_for(program, source, "resident_add", &error);
+  if (error != CL_SUCCESS || kernel == nullptr)
+    throw std::runtime_error("OpenCL resident Add kernel creation failed");
+  error = clSetKernelArg(kernel, 0, sizeof(lhs), &lhs);
+  if (error == CL_SUCCESS) error = clSetKernelArg(kernel, 1, sizeof(rhs), &rhs);
+  if (error == CL_SUCCESS) error = clSetKernelArg(kernel, 2, sizeof(output), &output);
+  const cl_uint op_code = static_cast<cl_uint>(op);
+  if (error == CL_SUCCESS) error = clSetKernelArg(kernel, 3, sizeof(op_code), &op_code);
+  if (error == CL_SUCCESS)
+    error = profiled_kernel(runtime, kernel, 1, nullptr, &element_count, nullptr,
+                            0, nullptr, nullptr);
+  clReleaseKernel(kernel);
+  if (error != CL_SUCCESS)
+    throw std::runtime_error("OpenCL resident Add enqueue failed: " +
+                             std::to_string(error));
+}
+
+void release_resident_buffer(cl_mem buffer) noexcept {
+  if (!buffer) return;
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  for (auto& entry : cache.devices) {
+    auto& runtime = *entry.second;
+    auto it = runtime.resident_sizes.find(buffer);
+    if (it == runtime.resident_sizes.end()) continue;
+    const auto bytes = it->second;
+    runtime.resident_sizes.erase(it);
+    runtime.recycle_buffer(buffer, bytes);
+    return;
+  }
+}
+
+ConvProfileStats get_conv_profile_stats(uint32_t vendor_id) {
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  ConvProfileStats result{};
+  for (const auto& entry : cache.devices) {
+    if (entry.second->vendor_id != vendor_id) continue;
+    const auto& stats = entry.second->conv_profile;
+    result.calls += stats.calls;
+    result.pointwise_calls += stats.pointwise_calls;
+    result.upload_device_ns += stats.upload_device_ns;
+    result.kernel_device_ns += stats.kernel_device_ns;
+    result.download_device_ns += stats.download_device_ns;
+    result.upload_host_blocking_ns += stats.upload_host_blocking_ns;
+    result.download_host_blocking_ns += stats.download_host_blocking_ns;
+  }
+  return result;
+}
+
+DeviceProfileStats get_device_profile_stats(uint32_t vendor_id) {
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  DeviceProfileStats result{};
+  for (const auto& entry : cache.devices) {
+    if (entry.second->vendor_id != vendor_id) continue;
+    const auto& stats = entry.second->profile;
+    result.write_calls += stats.write_calls;
+    result.kernel_calls += stats.kernel_calls;
+    result.read_calls += stats.read_calls;
+    result.upload_device_ns += stats.upload_device_ns;
+    result.kernel_device_ns += stats.kernel_device_ns;
+    result.download_device_ns += stats.download_device_ns;
+    result.upload_host_ns += stats.upload_host_ns;
+    result.kernel_submit_host_ns += stats.kernel_submit_host_ns;
+    result.download_host_ns += stats.download_host_ns;
+  }
+  return result;
+}
+
+double run_add_probe(const DeviceInfo& device, std::size_t element_count,
+                     std::size_t iterations) {
+  if (element_count == 0 || element_count > std::numeric_limits<cl_uint>::max() ||
+      iterations == 0 ||
+      element_count > static_cast<std::size_t>(-1) / sizeof(float)) {
+    throw std::invalid_argument("Invalid probe dimensions");
+  }
+  cl_int status = CL_SUCCESS;
+  cl_context context = clCreateContext(nullptr, 1, &device.device, nullptr,
+                                       nullptr, &status);
+  if (status != CL_SUCCESS || context == nullptr) {
+    throw std::runtime_error("clCreateContext failed");
+  }
+  const auto release_context = [&] { clReleaseContext(context); };
+  cl_command_queue queue =
+      clCreateCommandQueue(context, device.device, CL_QUEUE_PROFILING_ENABLE,
+                           &status);
+  if (status != CL_SUCCESS || queue == nullptr) {
+    release_context();
+    throw std::runtime_error("clCreateCommandQueue failed");
+  }
+  const char* source =
+      "__kernel void add(__global const float* a, __global const float* b, "
+      "__global float* c, uint n) { size_t i=get_global_id(0); "
+      "if(i<n) c[i]=a[i]+b[i]; }";
+  const std::size_t source_size = std::char_traits<char>::length(source);
+  cl_program program =
+      clCreateProgramWithSource(context, 1, &source, &source_size, &status);
+  cl_kernel kernel = nullptr;
+  cl_mem a = nullptr;
+  cl_mem b = nullptr;
+  cl_mem c = nullptr;
+  cl_event event = nullptr;
+  const auto cleanup = [&] {
+    if (event) clReleaseEvent(event);
+    if (c) clReleaseMemObject(c);
+    if (b) clReleaseMemObject(b);
+    if (a) clReleaseMemObject(a);
+    if (kernel) clReleaseKernel(kernel);
+    if (program) clReleaseProgram(program);
+    clReleaseCommandQueue(queue);
+    release_context();
+  };
+  if (status != CL_SUCCESS || program == nullptr ||
+      clBuildProgram(program, 1, &device.device, nullptr, nullptr, nullptr) !=
+          CL_SUCCESS) {
+    cleanup();
+    throw std::runtime_error("Could not build the OpenCL Add probe kernel");
+  }
+  kernel = clCreateKernel(program, "add", &status);
+  const std::size_t bytes = element_count * sizeof(float);
+  std::vector<float> input_a(element_count, 1.25F);
+  std::vector<float> input_b(element_count, 2.5F);
+  std::vector<float> output(element_count);
+  if (status == CL_SUCCESS) a = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &status);
+  if (status == CL_SUCCESS) b = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &status);
+  if (status == CL_SUCCESS) c = clCreateBuffer(context, CL_MEM_WRITE_ONLY, bytes, nullptr, &status);
+  if (status != CL_SUCCESS || !a || !b || !c ||
+      clEnqueueWriteBuffer(queue, a, CL_TRUE, 0, bytes, input_a.data(), 0, nullptr, nullptr) != CL_SUCCESS ||
+      clEnqueueWriteBuffer(queue, b, CL_TRUE, 0, bytes, input_b.data(), 0, nullptr, nullptr) != CL_SUCCESS) {
+    cleanup();
+    throw std::runtime_error("OpenCL Add probe buffer setup failed");
+  }
+  const cl_uint count = static_cast<cl_uint>(element_count);
+  status = clSetKernelArg(kernel, 0, sizeof(a), &a);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 1, sizeof(b), &b);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 2, sizeof(c), &c);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 3, sizeof(count), &count);
+  if (status != CL_SUCCESS) {
+    cleanup();
+    throw std::runtime_error("clSetKernelArg failed");
+  }
+  const std::size_t global = element_count;
+  constexpr std::size_t kWarmupIterations = 20;
+  cl_ulong elapsed_ns = 0;
+  for (std::size_t iteration = 0;
+       iteration < kWarmupIterations + iterations; ++iteration) {
+    if (event) {
+      clReleaseEvent(event);
+      event = nullptr;
+    }
+    if (clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, nullptr, 0,
+                               nullptr, &event) != CL_SUCCESS ||
+        clWaitForEvents(1, &event) != CL_SUCCESS) {
+      cleanup();
+      throw std::runtime_error("OpenCL Add probe dispatch failed");
+    }
+    cl_ulong start = 0;
+    cl_ulong end = 0;
+    if (clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START,
+                                sizeof(start), &start, nullptr) != CL_SUCCESS ||
+        clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, sizeof(end),
+                                &end, nullptr) != CL_SUCCESS) {
+      cleanup();
+      throw std::runtime_error("OpenCL event profiling failed");
+    }
+    if (iteration >= kWarmupIterations) {
+      elapsed_ns += end - start;
+    }
+  }
+  if (clEnqueueReadBuffer(queue, c, CL_TRUE, 0, bytes, output.data(), 0,
+                          nullptr, nullptr) != CL_SUCCESS) {
+    cleanup();
+    throw std::runtime_error("OpenCL Add probe readback failed");
+  }
+  for (std::size_t i = 0; i < element_count; ++i) {
+    if (output[i] != 3.75F) {
+      cleanup();
+      throw std::runtime_error("OpenCL Add probe returned an incorrect result");
+    }
+  }
+  cleanup();
+  return static_cast<double>(elapsed_ns) /
+         static_cast<double>(iterations) / 1000.0;
+}
+
+void execute_add(const DeviceInfo& device, const float* lhs, const float* rhs,
+                 float* output, std::size_t element_count) {
+  const std::vector<std::size_t> shape{element_count};
+  execute_elementwise(device, ElementwiseOp::Add, lhs, rhs, output,
+                      shape, shape, shape);
+}
+
+void execute_silu(const DeviceInfo& device, const float* input, float* output,
+                  std::size_t element_count) {
+  if (input == nullptr || output == nullptr || element_count == 0 ||
+      element_count > std::numeric_limits<cl_uint>::max() ||
+      element_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("Invalid OpenCL SiLU tensor");
+  }
+  const std::string source =
+      "__kernel void silu(__global const float* x,__global float* y,uint n){"
+      "size_t i=get_global_id(0);if(i<n){float v=x[i];"
+      "y[i]=v/(1.0f+exp(-v));}}";
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program = cache.program_for(runtime, device, source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = runtime.kernel_for(program, source, "silu", &status);
+  const std::size_t bytes = element_count * sizeof(float);
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
+  cl_mem output_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, bytes);
+    runtime.recycle_buffer(input_buffer, bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status != CL_SUCCESS || !kernel || !input_buffer || !output_buffer) {
+    cleanup();
+    throw std::runtime_error("OpenCL SiLU kernel/buffer setup failed");
+  }
+  const cl_uint count = static_cast<cl_uint>(element_count);
+  status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, 2, sizeof(count), &count);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = element_count;
+  if (status == CL_SUCCESS) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 bytes, output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL SiLU execution failed");
+  }
+}
+
+void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
+                         const float* lhs, const float* rhs, float* output,
+                         const std::vector<std::size_t>& lhs_shape,
+                         const std::vector<std::size_t>& rhs_shape,
+                         const std::vector<std::size_t>& output_shape) {
+  if (lhs == nullptr || rhs == nullptr || output == nullptr ||
+      lhs_shape.empty() || lhs_shape.size() != rhs_shape.size() ||
+      lhs_shape.size() != output_shape.size()) {
+    throw std::invalid_argument("Invalid OpenCL elementwise inputs");
+  }
+  const auto product = [](const std::vector<std::size_t>& shape) {
+    std::size_t count = 1;
+    for (const auto dimension : shape) {
+      if (dimension == 0 ||
+          dimension > std::numeric_limits<std::size_t>::max() / count) {
+        throw std::invalid_argument("Invalid OpenCL elementwise shape");
+      }
+      count *= dimension;
+    }
+    return count;
+  };
+  const std::size_t lhs_count = product(lhs_shape);
+  const std::size_t rhs_count = product(rhs_shape);
+  const std::size_t output_count = product(output_shape);
+  if (output_count > std::numeric_limits<cl_uint>::max() ||
+      lhs_count > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
+      rhs_count > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
+      output_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("OpenCL elementwise tensor is too large");
+  }
+  for (std::size_t i = 0; i < output_shape.size(); ++i) {
+    if ((lhs_shape[i] != 1 && lhs_shape[i] != output_shape[i]) ||
+        (rhs_shape[i] != 1 && rhs_shape[i] != output_shape[i])) {
+      throw std::invalid_argument("Invalid OpenCL broadcast dimensions");
+    }
+  }
+  const char* fastpath_setting =
+      std::getenv("OPENCL_EP_ELEMENTWISE_FASTPATH");
+  const bool linear_fastpath =
+      lhs_shape == rhs_shape && rhs_shape == output_shape &&
+      fastpath_setting != nullptr && std::string(fastpath_setting) == "1";
+  std::ostringstream source_builder;
+  source_builder << "__kernel void elt(__global const float* a,"
+                    "__global const float* b,__global float* c,"
+                    "uint n,uint op){size_t gid=get_global_id(0);"
+                    "if(gid>=n)return;";
+  if (linear_fastpath) {
+    source_builder << "float x=a[gid],y=b[gid];";
+  } else {
+    source_builder << "ulong rem=gid,ia=0,ib=0;";
+    std::size_t a_stride = 1;
+    std::size_t b_stride = 1;
+    for (std::size_t reverse = output_shape.size(); reverse > 0; --reverse) {
+      const std::size_t dim = reverse - 1;
+      source_builder << "ulong q" << dim << "=rem%" << output_shape[dim]
+                     << "UL;rem/=" << output_shape[dim] << "UL;"
+                     << "ia+=q" << dim << "*"
+                     << (lhs_shape[dim] == 1 ? 0 : a_stride) << "UL;"
+                     << "ib+=q" << dim << "*"
+                     << (rhs_shape[dim] == 1 ? 0 : b_stride) << "UL;";
+      a_stride *= lhs_shape[dim];
+      b_stride *= rhs_shape[dim];
+    }
+    source_builder << "float x=a[ia],y=b[ib];";
+  }
+  source_builder
+      <<
+                     "if(op==0)c[gid]=x+y;else if(op==1)c[gid]=x-y;"
+                     "else if(op==2)c[gid]=x*y;else if(op==3)c[gid]=x/y;"
+                     "else if(op==17){float v=x+y;c[gid]=v/(1.0f+exp(-v));}"
+                     "else c[gid]=1.0f/(1.0f+exp(-x));}";
+  const std::string source = source_builder.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  cl_program program = cache.program_for(runtime, device, source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = nullptr;
+  cl_mem a = nullptr;
+  cl_mem b = nullptr;
+  cl_mem c = nullptr;
+  const std::size_t lhs_bytes = lhs_count * sizeof(float);
+  const std::size_t rhs_bytes = rhs_count * sizeof(float);
+  const std::size_t output_bytes = output_count * sizeof(float);
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(c, output_bytes);
+    runtime.recycle_buffer(b, rhs_bytes);
+    runtime.recycle_buffer(a, lhs_bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS)
+    kernel = runtime.kernel_for(program, source, "elt", &status);
+  if (status == CL_SUCCESS) a = runtime.tensor_buffer(device, lhs, lhs_bytes, &status);
+  if (status == CL_SUCCESS) b = runtime.tensor_buffer(device, rhs, rhs_bytes, &status);
+  if (status == CL_SUCCESS) c = runtime.tensor_buffer(device, output, output_bytes, &status);
+  if (status != CL_SUCCESS || !kernel || !a || !b || !c) {
+    cleanup();
+    throw std::runtime_error("OpenCL Add: program or buffer creation failed");
+  }
+  const cl_uint count = static_cast<cl_uint>(output_count);
+  status = clSetKernelArg(kernel, 0, sizeof(a), &a);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 1, sizeof(b), &b);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 2, sizeof(c), &c);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 3, sizeof(count), &count);
+  const cl_uint op_code = static_cast<cl_uint>(op);
+  if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(op_code), &op_code);
+  if (status == CL_SUCCESS) status = profiled_write(runtime, a, CL_TRUE, 0, lhs_bytes, lhs, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS) status = profiled_write(runtime, b, CL_TRUE, 0, rhs_bytes, rhs, 0, nullptr, nullptr);
+  const std::size_t global = output_count;
+  if (status == CL_SUCCESS) status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS) status = profiled_read(runtime, c, CL_TRUE, 0, output_bytes, output, 0, nullptr, nullptr);
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Add: enqueue or synchronization failed");
+  }
+}
+
+void execute_concat(const DeviceInfo& device,
+                    const std::vector<const float*>& inputs,
+                    const std::vector<std::size_t>& axis_lengths,
+                    std::size_t outer_size, std::size_t inner_size,
+                    float* output, std::size_t output_count) {
+  if (inputs.empty() || inputs.size() != axis_lengths.size() ||
+      output == nullptr || output_count == 0 || outer_size == 0 ||
+      inner_size == 0 ||
+      output_count > std::numeric_limits<cl_uint>::max() ||
+      output_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("Invalid OpenCL Concat dimensions");
+  }
+  std::size_t axis_output = 0;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i] == nullptr || axis_lengths[i] == 0 ||
+        axis_lengths[i] > std::numeric_limits<std::size_t>::max() - axis_output) {
+      throw std::invalid_argument("Invalid OpenCL Concat input");
+    }
+    axis_output += axis_lengths[i];
+  }
+  if (outer_size > std::numeric_limits<std::size_t>::max() / axis_output ||
+      outer_size * axis_output >
+          std::numeric_limits<std::size_t>::max() / inner_size ||
+      outer_size * axis_output * inner_size != output_count) {
+    throw std::invalid_argument("OpenCL Concat output size mismatch");
+  }
+
+  std::ostringstream source;
+  source << "__kernel void concat(";
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (i != 0) source << ",";
+    source << "__global const float* x" << i;
+  }
+  source << ",__global float* out,ulong total){"
+         << "size_t gid=get_global_id(0);if(gid>=total)return;"
+         << "ulong inner=" << inner_size << "UL, axis_out=" << axis_output
+         << "UL;ulong outer=gid/(axis_out*inner);"
+         << "ulong pos=(gid/inner)%axis_out;ulong inner_pos=gid%inner;";
+  std::size_t axis_offset = 0;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    source << "if(pos>=" << axis_offset << "UL&&pos<"
+           << axis_offset + axis_lengths[i] << "UL){"
+           << "out[gid]=x" << i << "[outer*" << axis_lengths[i]
+           << "UL*inner+(pos-" << axis_offset
+           << "UL)*inner+inner_pos];}";
+    axis_offset += axis_lengths[i];
+  }
+  source << "}";
+  const std::string kernel_source = source.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  cl_program program = cache.program_for(runtime, device, kernel_source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = nullptr;
+  std::vector<cl_mem> buffers(inputs.size(), nullptr);
+  std::vector<std::size_t> buffer_bytes(inputs.size(), 0);
+  cl_mem output_buffer = nullptr;
+  const std::size_t output_bytes = output_count * sizeof(float);
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, output_bytes);
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+      runtime.recycle_buffer(buffers[i], buffer_bytes[i]);
+    }
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS)
+    kernel = runtime.kernel_for(program, kernel_source, "concat", &status);
+  if (status != CL_SUCCESS || !kernel) {
+    cleanup();
+    throw std::runtime_error("OpenCL Concat kernel setup failed");
+  }
+
+  std::size_t arg_index = 0;
+  for (std::size_t i = 0; i < inputs.size() && status == CL_SUCCESS; ++i) {
+    const std::size_t element_count = outer_size * axis_lengths[i] * inner_size;
+    const std::size_t bytes = element_count * sizeof(float);
+    buffer_bytes[i] = bytes;
+    buffers[i] = runtime.tensor_buffer(device, inputs[i], bytes, &status);
+    if (status == CL_SUCCESS) {
+      status = profiled_write(runtime, buffers[i], CL_TRUE, 0, bytes,
+                                    inputs[i], 0, nullptr, nullptr);
+    }
+    if (status == CL_SUCCESS) {
+      status = clSetKernelArg(kernel, static_cast<cl_uint>(arg_index),
+                              sizeof(cl_mem), &buffers[i]);
+      ++arg_index;
+    }
+  }
+  if (status == CL_SUCCESS) {
+    output_buffer = runtime.tensor_buffer(device, output, output_bytes, &status);
+  }
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, static_cast<cl_uint>(arg_index),
+                            sizeof(cl_mem), &output_buffer);
+    ++arg_index;
+  }
+  const cl_ulong total = static_cast<cl_ulong>(output_count);
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, static_cast<cl_uint>(arg_index),
+                            sizeof(total), &total);
+  }
+  const std::size_t global = output_count;
+  if (status == CL_SUCCESS) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr,
+                                    0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0, output_bytes,
+                                 output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Concat execution failed");
+  }
+}
+
+void execute_split(const DeviceInfo& device, const float* input,
+                   const std::vector<float*>& outputs,
+                   const std::vector<std::vector<std::size_t>>& output_shapes,
+                   const std::vector<std::size_t>& input_shape,
+                   std::size_t axis) {
+  if (input == nullptr || outputs.size() < 2 ||
+      outputs.size() != output_shapes.size() || input_shape.empty() ||
+      axis >= input_shape.size()) {
+    throw std::invalid_argument("Invalid OpenCL Split arguments");
+  }
+  const auto product = [](const std::vector<std::size_t>& shape) {
+    std::size_t count = 1;
+    for (const auto dimension : shape) {
+      if (dimension == 0 ||
+          dimension > std::numeric_limits<std::size_t>::max() / count) {
+        throw std::invalid_argument("Invalid OpenCL Split tensor shape");
+      }
+      count *= dimension;
+    }
+    return count;
+  };
+  std::vector<std::size_t> output_counts;
+  std::vector<std::size_t> axis_offsets;
+  std::size_t total = 0;
+  std::size_t axis_offset = 0;
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (outputs[i] == nullptr || output_shapes[i].size() != input_shape.size()) {
+      throw std::invalid_argument("Invalid OpenCL Split output");
+    }
+    for (std::size_t dim = 0; dim < input_shape.size(); ++dim) {
+      if (dim != axis && output_shapes[i][dim] != input_shape[dim]) {
+        throw std::invalid_argument("OpenCL Split non-axis dimensions differ");
+      }
+    }
+    const std::size_t count = product(output_shapes[i]);
+    if (count > std::numeric_limits<std::size_t>::max() - total ||
+        output_shapes[i][axis] >
+            std::numeric_limits<std::size_t>::max() - axis_offset) {
+      throw std::invalid_argument("OpenCL Split output size overflow");
+    }
+    output_counts.push_back(count);
+    axis_offsets.push_back(axis_offset);
+    total += count;
+    axis_offset += output_shapes[i][axis];
+  }
+  if (axis_offset != input_shape[axis] ||
+      total > std::numeric_limits<cl_uint>::max()) {
+    throw std::invalid_argument("OpenCL Split output sizes do not match input");
+  }
+  const std::size_t input_count = product(input_shape);
+  if (input_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("OpenCL Split input is too large");
+  }
+  std::ostringstream source;
+  source << "__kernel void split(__global const float* x";
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    source << ",__global float* y" << i;
+  }
+  source << ",ulong total){size_t gid=get_global_id(0);"
+            "if(gid>=total)return;";
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    source << "if(gid<" << start + output_counts[i]
+           << "UL){ulong idx=gid-" << start << "UL,rem=idx,off=0;";
+    for (std::size_t reverse = input_shape.size(); reverse > 0; --reverse) {
+      const std::size_t dim = reverse - 1;
+      const std::size_t input_stride =
+          std::accumulate(input_shape.begin() + dim + 1, input_shape.end(),
+                          std::size_t{1}, std::multiplies<std::size_t>());
+      source << "ulong q" << dim << "=rem%" << output_shapes[i][dim]
+             << "UL;rem/=" << output_shapes[i][dim] << "UL;off+=(q" << dim;
+      if (dim == axis) source << "+" << axis_offsets[i] << "UL";
+      source << ")*" << input_stride << "UL;";
+    }
+    source << "y" << i << "[idx]=x[off];return;}";
+    start += output_counts[i];
+  }
+  source << "}";
+  const std::string kernel_source = source.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program =
+      cache.program_for(runtime, device, kernel_source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = runtime.kernel_for(program, kernel_source, "split", &status);
+  const std::size_t input_bytes = input_count * sizeof(float);
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
+                           : nullptr;
+  std::vector<cl_mem> output_buffers(outputs.size(), nullptr);
+  std::vector<std::size_t> output_bytes(outputs.size());
+  for (std::size_t i = 0; i < outputs.size() && status == CL_SUCCESS; ++i) {
+    output_bytes[i] = output_counts[i] * sizeof(float);
+    output_buffers[i] =
+        runtime.tensor_buffer(device, outputs[i], output_bytes[i], &status);
+  }
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    for (std::size_t i = 0; i < output_buffers.size(); ++i) {
+      runtime.recycle_buffer(output_buffers[i], output_bytes[i]);
+    }
+    runtime.recycle_buffer(input_buffer, input_bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status != CL_SUCCESS || !kernel || !input_buffer ||
+      std::any_of(output_buffers.begin(), output_buffers.end(),
+                  [](cl_mem buffer) { return buffer == nullptr; })) {
+    cleanup();
+    throw std::runtime_error("OpenCL Split kernel/buffer setup failed");
+  }
+  status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  cl_uint argument = 1;
+  for (const auto buffer : output_buffers) {
+    if (status == CL_SUCCESS) {
+      status = clSetKernelArg(kernel, argument, sizeof(buffer), &buffer);
+    }
+    ++argument;
+  }
+  const cl_ulong global_count = static_cast<cl_ulong>(total);
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, argument, sizeof(global_count),
+                            &global_count);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  input_bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = total;
+  if (status == CL_SUCCESS) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  for (std::size_t i = 0; i < output_buffers.size() && status == CL_SUCCESS;
+       ++i) {
+    status = profiled_read(runtime, output_buffers[i], CL_TRUE, 0,
+                                 output_bytes[i], outputs[i], 0, nullptr,
+                                 nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Split execution failed");
+  }
+}
+
+void execute_pool2d(const DeviceInfo& device, const float* input, float* output,
+                    std::size_t batches, std::size_t channels,
+                    std::size_t input_height, std::size_t input_width,
+                    std::size_t output_height, std::size_t output_width,
+                    std::size_t kernel_height, std::size_t kernel_width,
+                    std::size_t stride_height, std::size_t stride_width,
+                    std::size_t pad_top, std::size_t pad_left, bool average,
+                    bool count_include_pad) {
+  if (input == nullptr || output == nullptr || batches == 0 || channels == 0 ||
+      input_height == 0 || input_width == 0 || output_height == 0 ||
+      output_width == 0 || kernel_height == 0 || kernel_width == 0 ||
+      stride_height == 0 || stride_width == 0) {
+    throw std::invalid_argument("Invalid OpenCL Pool2D dimensions");
+  }
+  const auto checked_product = [](std::initializer_list<std::size_t> dims) {
+    std::size_t product = 1;
+    for (const auto dim : dims) {
+      if (dim > std::numeric_limits<std::size_t>::max() / product) {
+        throw std::invalid_argument("OpenCL Pool2D tensor size overflow");
+      }
+      product *= dim;
+    }
+    return product;
+  };
+  const std::size_t input_count =
+      checked_product({batches, channels, input_height, input_width});
+  const std::size_t output_count =
+      checked_product({batches, channels, output_height, output_width});
+  if (output_count > std::numeric_limits<cl_uint>::max()) {
+    throw std::invalid_argument("OpenCL Pool2D tensor is too large");
+  }
+  std::ostringstream kernel_source;
+  kernel_source << "__kernel void pool2d(__global const float* x,"
+                   "__global float* y,ulong total){"
+                   "size_t gid=get_global_id(0);if(gid>=total)return;"
+      "ulong ow=" << output_width << "UL,oh=" << output_height
+      << "UL,c=" << channels << "UL,iw=" << input_width
+      << "UL,ih=" << input_height
+      << "UL;ulong ow_i=gid%ow;ulong oh_i=(gid/ow)%oh;"
+         "ulong channel=(gid/(ow*oh))%c;ulong batch=gid/(ow*oh*c);"
+      "long h0=(long)(oh_i*" << stride_height << "UL)-(long)" << pad_top
+      << "UL;long w0=(long)(ow_i*" << stride_width << "UL)-(long)"
+      << pad_left << "UL;float acc="
+      << (average ? "0.0f;" : "-3.402823466e+38f;")
+      << "uint valid=0;for(uint kh=0;kh<" << kernel_height
+      << "U;++kh){long h=h0+(long)kh;if(h<0||h>=(long)ih)continue;"
+      "for(uint kw=0;kw<" << kernel_width
+      << "U;++kw){long w=w0+(long)kw;if(w<0||w>=(long)iw)continue;"
+      "ulong offset=((batch*c+channel)*ih+(ulong)h)*iw+(ulong)w;";
+  if (average) {
+    kernel_source << "acc+=x[offset];++valid;";
+  } else {
+    kernel_source << "acc=fmax(acc,x[offset]);";
+  }
+  kernel_source << "}}";
+  if (average) {
+    kernel_source << "uint divisor="
+                  << (count_include_pad
+                          ? std::to_string(kernel_height * kernel_width) + "U"
+                          : "valid")
+                  << ";y[gid]=divisor?acc/(float)divisor:0.0f;";
+  } else {
+    kernel_source << "y[gid]=acc;";
+  }
+  kernel_source << "}";
+  if (average && kernel_height==2 && kernel_width==2 && stride_width==1 &&
+      stride_height==1 && !pad_top && !pad_left && input_width==output_width+1 &&
+      input_height==output_height+1) {
+    // Sum each column before the horizontal reduction. Rounding at ties
+    // matters for a following QuantizeLinear.
+    kernel_source.str("");
+    kernel_source << "__kernel void pool2d(__global const float* x,__global float* y,ulong total){"
+                     "uint i=get_global_id(0);if(i>=total)return;uint W=" << input_width
+                  << ",H=" << input_height << ",r=i/(W-1),p=i+r+r/(H-1)*W;"
+                     "y[i]=((x[p]+x[p+W])+(x[p+1]+x[p+W+1]))*0.25f;}";
+  }
+  const std::string source = kernel_source.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  cl_program program = cache.program_for(runtime, device, source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = nullptr;
+  cl_mem input_buffer = nullptr;
+  cl_mem output_buffer = nullptr;
+  const std::size_t input_bytes = input_count * sizeof(float);
+  const std::size_t output_bytes = output_count * sizeof(float);
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, output_bytes);
+    runtime.recycle_buffer(input_buffer, input_bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS)
+    kernel = runtime.kernel_for(program, source, "pool2d", &status);
+  if (status == CL_SUCCESS) {
+    input_buffer = runtime.tensor_buffer(device, input, input_bytes, &status);
+  }
+  if (status == CL_SUCCESS) {
+    output_buffer = runtime.tensor_buffer(device, output, output_bytes, &status);
+  }
+  if (status != CL_SUCCESS || !kernel || !input_buffer ||
+      !output_buffer) {
+    cleanup();
+    throw std::runtime_error("OpenCL Pool2D kernel/buffer setup failed");
+  }
+  status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  const cl_ulong total = static_cast<cl_ulong>(output_count);
+  if (status == CL_SUCCESS) {
+    status = clSetKernelArg(kernel, 2, sizeof(total), &total);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  input_bytes, input, 0,
+                                  nullptr, nullptr);
+  }
+  const std::size_t global = output_count;
+  if (status == CL_SUCCESS) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr,
+                                    0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 output_bytes, output, 0,
+                                 nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Pool2D execution failed");
+  }
+}
+
+void execute_resize_nearest_2d(const DeviceInfo& device, const float* input,
+                               float* output, std::size_t batches,
+                               std::size_t channels, std::size_t input_height,
+                               std::size_t input_width,
+                               std::size_t output_height,
+                               std::size_t output_width, float scale_height,
+                               float scale_width) {
+  if (!input || !output || batches == 0 || channels == 0 || input_height == 0 ||
+      input_width == 0 || output_height == 0 || output_width == 0 ||
+      !std::isfinite(scale_height) || !std::isfinite(scale_width) ||
+      scale_height <= 0.0F || scale_width <= 0.0F) {
+    throw std::invalid_argument("Invalid OpenCL Resize dimensions or scales");
+  }
+  const auto checked_product = [](std::initializer_list<std::size_t> dims) {
+    std::size_t result = 1;
+    for (const auto dim : dims) {
+      if (dim > std::numeric_limits<std::size_t>::max() / result) {
+        throw std::invalid_argument("OpenCL Resize tensor size overflow");
+      }
+      result *= dim;
+    }
+    return result;
+  };
+  const std::size_t input_count =
+      checked_product({batches, channels, input_height, input_width});
+  const std::size_t output_count =
+      checked_product({batches, channels, output_height, output_width});
+  if (output_count > std::numeric_limits<cl_uint>::max()) {
+    throw std::invalid_argument("OpenCL Resize output is too large");
+  }
+  std::ostringstream source;
+  source << "__kernel void resize_nearest(__global const float* x,"
+            "__global float* y,ulong total){"
+            "size_t gid=get_global_id(0);if(gid>=total)return;"
+         << "ulong iw=" << input_width << "UL,ih=" << input_height
+         << "UL,ow=" << output_width << "UL,oh=" << output_height
+         << "UL,plane=ow*oh;ulong batch_channel=gid/plane;"
+            "ulong oy=(gid/ow)%oh,ox=gid%ow;"
+            "ulong iy=min((ulong)floor((float)oy/"
+         << std::fixed << std::setprecision(9) << scale_height
+         << "f),(ulong)(ih-1));"
+            "ulong ix=min((ulong)floor((float)ox/"
+         << std::setprecision(9) << scale_width
+         << "f),(ulong)(iw-1));"
+            "y[gid]=x[(batch_channel*ih+iy)*iw+ix];}";
+  const std::string kernel_source = source.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program = cache.program_for(runtime, device, kernel_source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel =
+      runtime.kernel_for(program, kernel_source, "resize_nearest", &status);
+  const std::size_t input_bytes = input_count * sizeof(float);
+  const std::size_t output_bytes = output_count * sizeof(float);
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
+                           : nullptr;
+  cl_mem output_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, output_bytes, &status)
+                           : nullptr;
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, output_bytes);
+    runtime.recycle_buffer(input_buffer, input_bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  const cl_ulong total = static_cast<cl_ulong>(output_count);
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 2, sizeof(total), &total);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  input_bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = output_count;
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 output_bytes, output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL nearest Resize execution failed");
+  }
+}
+
+void execute_softmax(const DeviceInfo& device, const float* input,
+                     float* output, const std::vector<std::size_t>& shape,
+                     std::size_t axis) {
+  if (!input || !output || shape.empty() || axis >= shape.size() ||
+      std::any_of(shape.begin(), shape.end(),
+                  [](std::size_t dim) { return dim == 0; })) {
+    throw std::invalid_argument("Invalid OpenCL Softmax tensor or axis");
+  }
+  const auto checked_product = [](auto begin, auto end) {
+    std::size_t result = 1;
+    for (auto it = begin; it != end; ++it) {
+      if (*it > std::numeric_limits<std::size_t>::max() / result) {
+        throw std::invalid_argument("OpenCL Softmax tensor size overflow");
+      }
+      result *= *it;
+    }
+    return result;
+  };
+  const std::size_t outer = checked_product(shape.begin(), shape.begin() + axis);
+  const std::size_t inner = checked_product(shape.begin() + axis + 1, shape.end());
+  const std::size_t axis_size = shape[axis];
+  if (outer > std::numeric_limits<std::size_t>::max() / inner) {
+    throw std::invalid_argument("OpenCL Softmax group count overflow");
+  }
+  const std::size_t groups = outer * inner;
+  const std::size_t element_count =
+      checked_product(shape.begin(), shape.end());
+  if (groups > std::numeric_limits<cl_uint>::max() ||
+      element_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("OpenCL Softmax tensor is too large");
+  }
+  std::ostringstream source;
+  source << "__kernel void softmax(__global const float* x,__global float* y,"
+            "uint groups){size_t g=get_global_id(0);if(g>=groups)return;"
+         << "ulong inner=" << inner << "UL,axis_size=" << axis_size
+         << "UL,outer=g/inner,inner_i=g%inner;"
+            "ulong base=outer*axis_size*inner+inner_i;"
+            "float m=-3.402823466e+38f;"
+            "for(ulong i=0;i<axis_size;++i)m=fmax(m,x[base+i*inner]);"
+            "float sum=0.0f;for(ulong i=0;i<axis_size;++i)"
+            "sum+=exp(x[base+i*inner]-m);"
+            "for(ulong i=0;i<axis_size;++i)"
+            "y[base+i*inner]=exp(x[base+i*inner]-m)/sum;}";
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program = cache.program_for(runtime, device, source.str());
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel =
+      runtime.kernel_for(program, source.str(), "softmax", &status);
+  const std::size_t bytes = element_count * sizeof(float);
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
+  cl_mem output_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, bytes);
+    runtime.recycle_buffer(input_buffer, bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  const cl_uint group_count = static_cast<cl_uint>(groups);
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 2, sizeof(group_count), &group_count);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = groups;
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 bytes, output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Softmax execution failed");
+  }
+}
+
+void execute_copy(const DeviceInfo& device, const float* input, float* output,
+                  std::size_t element_count) {
+  if (!input || !output || element_count == 0 ||
+      element_count > std::numeric_limits<cl_uint>::max() ||
+      element_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("Invalid OpenCL copy tensor");
+  }
+  const std::string source =
+      "__kernel void copy_tensor(__global const float* x,__global float* y,"
+      "uint n){size_t i=get_global_id(0);if(i<n)y[i]=x[i];}";
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program = cache.program_for(runtime, device, source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel = runtime.kernel_for(program, source, "copy_tensor", &status);
+  const std::size_t bytes = element_count * sizeof(float);
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
+  cl_mem output_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    runtime.recycle_buffer(output_buffer, bytes);
+    runtime.recycle_buffer(input_buffer, bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  const cl_uint count = static_cast<cl_uint>(element_count);
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 2, sizeof(count), &count);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = element_count;
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 bytes, output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL copy execution failed");
+  }
+}
+
+static void execute_transpose_impl(const DeviceInfo& device, const void* input,
+                                   void* output,
+                                   const std::vector<std::size_t>& input_shape,
+                                   const std::vector<std::size_t>& permutation,
+                                   bool resident) {
+  const std::size_t rank = input_shape.size();
+  if (!input || !output || rank == 0 || rank > 8 ||
+      permutation.size() != rank ||
+      std::any_of(input_shape.begin(), input_shape.end(),
+                  [](std::size_t dim) { return dim == 0; })) {
+    throw std::invalid_argument("Invalid OpenCL Transpose tensor or permutation");
+  }
+  std::vector<bool> seen(rank, false);
+  std::vector<std::size_t> output_shape(rank);
+  std::vector<std::size_t> input_strides(rank, 1);
+  for (std::size_t dim = rank; dim > 1; --dim) {
+    const std::size_t index = dim - 2;
+    if (input_strides[index + 1] >
+        std::numeric_limits<std::size_t>::max() / input_shape[index + 1]) {
+      throw std::invalid_argument("OpenCL Transpose stride overflow");
+    }
+    input_strides[index] =
+        input_strides[index + 1] * input_shape[index + 1];
+  }
+  std::size_t output_count = 1;
+  for (std::size_t i = 0; i < rank; ++i) {
+    if (permutation[i] >= rank || seen[permutation[i]]) {
+      throw std::invalid_argument("Invalid OpenCL Transpose permutation");
+    }
+    seen[permutation[i]] = true;
+    output_shape[i] = input_shape[permutation[i]];
+    if (output_shape[i] >
+        std::numeric_limits<std::size_t>::max() / output_count) {
+      throw std::invalid_argument("OpenCL Transpose output size overflow");
+    }
+    output_count *= output_shape[i];
+  }
+  if (output_count > std::numeric_limits<cl_uint>::max() ||
+      output_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    throw std::invalid_argument("OpenCL Transpose tensor is too large");
+  }
+  std::ostringstream source;
+  source << "__kernel void transpose_tensor(__global const float* x,"
+            "__global float* y,uint total){size_t gid=get_global_id(0);"
+            "if(gid>=total)return;ulong rem=gid,offset=0;";
+  for (std::size_t reverse = rank; reverse > 0; --reverse) {
+    const std::size_t out_dim = reverse - 1;
+    source << "ulong c" << out_dim << "=rem%" << output_shape[out_dim]
+           << "UL;rem/=" << output_shape[out_dim] << "UL;offset+=c"
+           << out_dim << "*" << input_strides[permutation[out_dim]] << "UL;";
+  }
+  source << "y[gid]=x[offset];}";
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program =
+      cache.program_for(runtime, device, source.str());
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel =
+      runtime.kernel_for(program, source.str(), "transpose_tensor", &status);
+  const std::size_t bytes = output_count * sizeof(float);
+  cl_mem input_buffer = resident ? reinterpret_cast<cl_mem>(const_cast<void*>(input))
+                                 : (status == CL_SUCCESS ? runtime.acquire_buffer(bytes, &status) : nullptr);
+  cl_mem output_buffer = resident ? reinterpret_cast<cl_mem>(output)
+                                  : (status == CL_SUCCESS ? runtime.acquire_buffer(bytes, &status) : nullptr);
+  if (resident) {
+    try {
+      if (!runtime.resident_sizes.count(input_buffer) ||
+          !runtime.resident_sizes.count(output_buffer))
+        throw std::invalid_argument("Unknown resident Transpose allocation");
+      validate_resident_buffer(runtime, input_buffer, input, bytes);
+      validate_resident_buffer(runtime, output_buffer, output, bytes);
+      if (input_buffer == output_buffer)
+        throw std::invalid_argument("Resident Transpose cannot be in-place");
+    } catch (...) {
+      if (kernel) clReleaseKernel(kernel);
+      throw;
+    }
+  }
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    if (!resident) {
+      runtime.recycle_buffer(output_buffer, bytes);
+      runtime.recycle_buffer(input_buffer, bytes);
+    }
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  }
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 1, sizeof(output_buffer), &output_buffer);
+  }
+  const cl_uint count = static_cast<cl_uint>(output_count);
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = clSetKernelArg(kernel, 2, sizeof(count), &count);
+  }
+  if (!resident && status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  bytes, input, 0, nullptr, nullptr);
+  }
+  const std::size_t global = output_count;
+  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                    nullptr, 0, nullptr, nullptr);
+  }
+  if (!resident && status == CL_SUCCESS && input_buffer && output_buffer) {
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 bytes, output, 0, nullptr, nullptr);
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Transpose execution failed");
+  }
+}
+
+void execute_transpose(const DeviceInfo& device, const float* input,
+                       float* output,
+                       const std::vector<std::size_t>& input_shape,
+                       const std::vector<std::size_t>& permutation) {
+  execute_transpose_impl(device, input, output, input_shape, permutation, false);
+}
+
+void execute_resident_transpose(const DeviceInfo& device, cl_mem input,
+                                cl_mem output,
+                                const std::vector<std::size_t>& input_shape,
+                                const std::vector<std::size_t>& permutation) {
+  execute_transpose_impl(device, input, output, input_shape, permutation, true);
+}
+
+void execute_conv2d(const DeviceInfo& device, const float* input,
+                    const float* weights, const float* bias, float* output,
+                    std::size_t batches, std::size_t input_channels,
+                    std::size_t input_height, std::size_t input_width,
+                    std::size_t output_channels, std::size_t output_height,
+                    std::size_t output_width, std::size_t kernel_height,
+                    std::size_t kernel_width, std::size_t stride_height,
+                    std::size_t stride_width, std::size_t pad_top,
+                    std::size_t pad_left, std::size_t dilation_height,
+                    std::size_t dilation_width, std::size_t groups,
+                    bool apply_silu) {
+  if (!input || !weights || !output || batches == 0 || input_channels == 0 ||
+      output_channels == 0 || groups == 0 ||
+      input_channels % groups != 0 || output_channels % groups != 0 ||
+      input_height == 0 || input_width == 0 || output_height == 0 ||
+      output_width == 0 || kernel_height == 0 || kernel_width == 0 ||
+      stride_height == 0 || stride_width == 0 || dilation_height == 0 ||
+      dilation_width == 0) {
+    throw std::invalid_argument("Invalid OpenCL Conv2D dimensions");
+  }
+  const auto product = [](std::initializer_list<std::size_t> dims) {
+    std::size_t result = 1;
+    for (const auto dim : dims) {
+      if (dim > std::numeric_limits<std::size_t>::max() / result) {
+        throw std::invalid_argument("OpenCL Conv2D tensor size overflow");
+      }
+      result *= dim;
+    }
+    return result;
+  };
+  const std::size_t input_count =
+      product({batches, input_channels, input_height, input_width});
+  const std::size_t weight_count =
+      product({output_channels, input_channels / groups, kernel_height,
+               kernel_width});
+  const std::size_t output_count =
+      product({batches, output_channels, output_height, output_width});
+  const std::size_t blocks_x = (output_width + 3) / 4;
+  const char* pointwise_setting =
+      std::getenv("OPENCL_EP_CONV_POINTWISE");
+  const bool pointwise_tiled_enabled =
+      pointwise_setting == nullptr || std::string(pointwise_setting) != "0";
+  const bool pointwise_tiled =
+      pointwise_tiled_enabled &&
+      kernel_height == 1 && kernel_width == 1 && groups == 1 &&
+      stride_width == 1 && dilation_height == 1 && dilation_width == 1;
+  const char* channel_tile_setting =
+      std::getenv("OPENCL_EP_CONV_CHANNEL_TILE");
+  const bool channel_tiled =
+      channel_tile_setting != nullptr &&
+      std::string(channel_tile_setting) == "1" && groups == 1 &&
+      output_channels >= 4 && (kernel_height > 1 || kernel_width > 1);
+  const auto* spatial_setting = std::getenv("OPENCL_EP_SPATIAL");
+  const bool spatial_shape = device.resident && (!spatial_setting || *spatial_setting != '0') &&
+      groups == 1 && batches == 1 && output_channels % 4 == 0 &&
+      kernel_width == 3 && kernel_height == 3 && dilation_height == 1 &&
+      dilation_width == 1 && pad_top == 1 && pad_left == 1 &&
+      stride_width == stride_height && stride_width <= 2 &&
+      (input_width-1)/stride_width+1 == output_width && (input_height-1)/stride_height+1 == output_height &&
+      input_count <= INT32_MAX && weight_count <= INT32_MAX;
+  const bool spatial = spatial_shape && output_width % 4 == 0 &&
+      input_width == output_width * stride_width && input_height == output_height * stride_height;
+  const bool use_channel_tiled = pointwise_tiled || channel_tiled || spatial;
+  const auto* flat_setting = std::getenv("OPENCL_EP_FLAT");
+  const bool flat = device.resident && pointwise_tiled && flat_setting && *flat_setting != '0' &&
+      batches == 1 && stride_height == 1 && pad_top == 0 && pad_left == 0 &&
+      input_width == output_width && input_height == output_height &&
+      output_width % 4 == 0 && output_channels % 8 == 0 &&
+      input_count <= UINT32_MAX && weight_count <= UINT32_MAX;
+  const auto* gemm_setting = std::getenv("OPENCL_EP_GEMM");
+  const bool use_gemm = !gemm_setting || (*gemm_setting == '1' ||
+      (pointwise_tiled && *gemm_setting == 'p') || (spatial && *gemm_setting == 's'));
+  const bool gemm = device.resident && use_gemm &&
+      (spatial_shape || (pointwise_tiled && stride_height == 1 && !pad_top && !pad_left &&
+                   batches == 1 && input_width == output_width && input_height == output_height)) &&
+      input_channels % 8 == 0 && output_channels % 32 == 0 &&
+      input_count <= INT32_MAX && weight_count <= INT32_MAX && output_count <= INT32_MAX;
+  const auto* wide_setting = std::getenv("OPENCL_EP_WIDE");
+  const int rows = (!wide_setting || *wide_setting != '0') && output_channels % 64 == 0 ? 8 : 4;
+  const bool blocked = device.blocked_sums && weight_count / output_channels > 128;
+  const unsigned block_k = output_height * output_width <= 64 ? 256 : 128;
+  const std::size_t output_channel_tiles = flat ? output_channels / 8 : (output_channels + 3) / 4;
+  const std::size_t work_count =
+      use_channel_tiled
+          ? product({batches, output_channel_tiles, output_height, blocks_x})
+          : product({batches, output_channels, output_height, blocks_x});
+  if (output_count > std::numeric_limits<cl_uint>::max() ||
+      work_count > std::numeric_limits<cl_uint>::max()) {
+    throw std::invalid_argument("OpenCL Conv2D output is too large");
+  }
+  std::ostringstream source;
+  if (gemm) {
+    const auto* depth_setting = std::getenv("OPENCL_EP_TILE_K");
+    // Keep deeper tiles opt-in until the long-run NVIDIA fault is isolated.
+    int requested = 8;
+    if (depth_setting) {
+      if (std::strcmp(depth_setting,"32")==0) requested=32;
+      if (std::strcmp(depth_setting,"16")==0) requested=16;
+      if (std::strcmp(depth_setting,"8")==0) requested=8;
+    }
+    const int depth = input_channels % requested == 0 ? requested : 8;
+    // Implicit im2col: 128 lanes stage a 64-position tile and 32 or 64
+    // channels of weights per K tile, without a global im2col buffer.
+    source << "__kernel void conv2d(__global const float* x,__global const float* w,"
+              "__global const float* b,__global float* y,ulong total){"
+           << "const uint P=" << output_height * output_width << ",K=" << weight_count / output_channels
+           << ",W=" << input_width << ",H=" << input_height << ",S=" << stride_width
+           << ",OW=" << output_width << ";"
+              "uint t=get_local_id(0),g=get_group_id(0),base=g%((P+63)/64)*64,"
+              "oc=g/((P+63)/64)*" << rows*8 << ",r=t/16*" << rows << ",col=t%16;"
+              "__local float X[" << depth << "][64];__local float A[" << rows*8 << "][" << depth << "];";
+    for (int c = 0; c < rows; ++c)
+      source << "float4 a" << c << "=0.f;";
+    if (blocked) {
+      for (int c=0;c<rows;++c) source << "float4 sum" << c << "=0.f;";
+    }
+    source << "for(uint k=0;k<K;k+=" << depth << "){uint p=base+col*4;"
+              "uint wr=t/" << depth << ",wk=t%" << depth << ";";
+    for (int offset = 0; offset < rows*8; offset += 128/depth)
+      source << "A[" << offset << "+wr][wk]=w[(oc+" << offset << "+wr)*K+k+wk];";
+    source << "\n#pragma unroll\nfor(uint xi=t/16;xi<" << depth << ";xi+=8){uint j=k+xi;";
+    if (spatial_shape && !spatial) {
+      source << "for(uint d=0;d<4;++d){uint u=p+d;"
+                "uint iy=u/OW*S+j%9/3-1,ix=u%OW*S+j%3-1;"
+                "X[xi][col*4+d]=(iy<H&&ix<W&&u<P)?x[(j/9*H+iy)*W+ix]:0.f;}";
+    } else if (spatial) {
+      source << "uint iy=p/(W/S)*S+j%9/3-1,ix=p%(W/S)*S+j%3-1;"
+                "uint row=(j/9*H+iy)*W;"
+                "for(uint d=0;d<4;++d){uint u=ix+d*S;"
+                "X[xi][col*4+d]=(iy<H&&u<W&&p<P)?x[row+u]:0.0f;}";
+    } else {
+      if (output_height * output_width % 4 == 0)
+        source << "vstore4(p<P?vload4(0,x+j*P+p):(float4)(0.0f),0,X[xi]+col*4);";
+      else
+        source << "for(uint d=0;d<4;++d)X[xi][col*4+d]=p+d<P?x[j*P+p+d]:0.0f;";
+    }
+    source << "}barrier(CLK_LOCAL_MEM_FENCE);"
+              "\n#pragma unroll\nfor(uint i=0;i<" << depth << ";++i){"
+              "float4 v=vload4(0,X[i]+col*4);";
+    for (int c = 0; c < rows; ++c)
+      source << "a" << c << "=fma(v,(float4)(A[r+" << c << "][i]),a" << c << ");";
+    source << "}barrier(CLK_LOCAL_MEM_FENCE);";
+    if (blocked) {
+      source << "if((k+" << depth << ")%" << block_k << "==0||k+" << depth << "==K){";
+      for (int c=0;c<rows;++c)
+        source << "sum" << c << "+=a" << c << ";a" << c << "=0.f;";
+      source << "}";
+    }
+    source << "}uint pos=base+col*4;";
+    for (int c = 0; c < rows; ++c) {
+      if (blocked) source << "a" << c << "=sum" << c << ";";
+      source << "a" << c << "+=b[oc+r+" << c << "];";
+      if (apply_silu) source << "a" << c << "/=(1.0f+exp(-a" << c << "));";
+      if (output_height * output_width % 4 == 0)
+        source << "if(pos<P)vstore4(a" << c << ",0,y+(oc+r+" << c << ")*P+pos);";
+      else
+        source << "for(uint d=0;d<4;++d)if(pos+d<P)y[(oc+r+" << c << ")*P+pos+d]=a" << c << "[d];";
+    }
+    source << "}";
+  } else if (flat) {
+    source << "__kernel void conv2d(__global const float* x,__global const float* w,"
+              "__global const float* b,__global float* y,ulong total){"
+              "uint id=get_global_id(0);if(id>=total)return;"
+           << "const uint P=" << output_height * output_width << ",C=" << input_channels
+           << ";uint pos=id%(P/4)*4,oc=id/(P/4)*8;";
+    for (int c = 0; c < 8; ++c)
+      source << "float4 a" << c << "=b[oc+" << c << "];";
+    source << "for(uint ic=0;ic<C;++ic){float4 v=vload4(0,x+ic*P+pos);";
+    for (int c = 0; c < 8; ++c)
+      source << "a" << c << "=fma(v,(float4)(w[(oc+" << c << ")*C+ic]),a" << c << ");";
+    source << "}";
+    for (int c = 0; c < 8; ++c) {
+      if (apply_silu) source << "a" << c << "/=(1.0f+exp(-a" << c << "));";
+      source << "vstore4(a" << c << ",0,y+(oc+" << c << ")*P+pos);";
+    }
+    source << "}";
+  } else if (spatial) {
+    // Four adjacent outputs share a row window. Shift registers instead of
+    // reloading the overlapping columns for every filter tap and channel.
+    source << "__kernel void conv2d(__global const float* x,__global const float* w,"
+              "__global const float* b,__global float* y,ulong total){"
+              "uint id=get_global_id(0);if(id>=total)return;"
+           << "const uint W=" << input_width << ",H=" << input_height
+           << ",C=" << input_channels << ",S=" << stride_width
+           << ",B=" << blocks_x << ",P=" << output_width * output_height << ";"
+              "uint ox=id%B*4,oy=id/B%(H/S),oc=id/(P/4)*4;"
+              "uint ix=ox*S;float4 a0=0.f,a1=0.f,a2=0.f,a3=0.f;"
+              "for(uint ic=0;ic<C;++ic){for(uint ky=0;ky<3;++ky){"
+              "uint iy=oy*S+ky-1;if(iy>=H)continue;"
+              "__global const float* row=x+(ic*H+iy)*W+ix;"
+              "float left=ix?row[-1]:0.0f;";
+    if (stride_width == 1) {
+      source << "float4 v1=vload4(0,row);float right=ix+4<W?row[4]:0.0f;"
+                "float4 v0=(float4)(left,v1.xyz),v2=(float4)(v1.yzw,right);";
+    } else {
+      source << "float8 p=vload8(0,row);float4 v1=p.even,v2=p.odd;"
+                "float4 v0=(float4)(left,v2.xyz);";
+    }
+    for (int c = 0; c < 4; ++c) {
+      source << "{float3 wt=vload3(0,w+((oc+" << c << ")*C+ic)*9+ky*3);";
+      for (int k = 0; k < 3; ++k)
+        source << "a" << c << "=fma(v" << k << ",(float4)(wt.s" << k << "),a" << c << ");";
+      source << "}";
+    }
+    source << "}}";
+    for (int c = 0; c < 4; ++c) {
+      source << "a" << c << "+=b[oc+" << c << "];";
+      if (apply_silu) source << "a" << c << "/=(1.0f+exp(-a" << c << "));";
+      source << "vstore4(a" << c << ",0,y+(oc+" << c << ")*P+oy*(W/S)+ox);";
+    }
+    source << "}";
+  } else if (use_channel_tiled) {
+    source << "__kernel void conv2d(__global const float* x,"
+              "__global const float* w,__global const float* b,"
+              "__global float* y,ulong total){"
+              "size_t gid=get_global_id(0);if(gid>=total)return;"
+            << "ulong ow=" << output_width << "UL,oh=" << output_height
+            << "UL,iw=" << input_width << "UL,ih=" << input_height
+            << "UL,icn=" << input_channels << "UL,ocn=" << output_channels
+            << "UL,khn=" << kernel_height << "UL,kwn=" << kernel_width
+            << "UL,blocks=" << blocks_x << "UL,octiles="
+            << output_channel_tiles << "UL;ulong bx=gid%blocks;"
+               "ulong oy=(gid/blocks)%oh;"
+               "ulong oct=(gid/(blocks*oh))%octiles;"
+               "ulong n=gid/(blocks*oh*octiles);ulong ox=bx*4,oc0=oct*4;"
+               "long iy0=(long)(oy*"
+            << stride_height << "UL)-(long)" << pad_top
+            << "UL;float4 a0=(float4)(oc0<ocn?b[oc0]:0.0f);"
+               "float4 a1=(float4)(oc0+1<ocn?b[oc0+1]:0.0f);"
+               "float4 a2=(float4)(oc0+2<ocn?b[oc0+2]:0.0f);"
+               "float4 a3=(float4)(oc0+3<ocn?b[oc0+3]:0.0f);"
+               "for(ulong ic=0;ic<icn;++ic){for(ulong ky=0;ky<khn;++ky){"
+               "long iy=iy0+(long)(ky*"
+            << dilation_height << "UL);if(iy<0||iy>=(long)ih)continue;"
+               "for(ulong kx=0;kx<kwn;++kx){float4 v=(float4)(0.0f);"
+               "long ix0=(long)(ox*"
+            << stride_width << "UL)-(long)" << pad_left
+            << "UL+(long)(kx*" << dilation_width
+            << "UL);ulong xi=((n*icn+ic)*ih+(ulong)iy)*iw+(ulong)ix0;";
+    if (stride_width == 1) {
+      source << "if(ox+3<ow&&ix0>=0&&ix0+3<(long)iw&&(xi&3UL)==0){"
+                "v=vload4(0,x+xi);}else{";
+    }
+    for (std::size_t lane = 0; lane < 4; ++lane) {
+      source << "if(ox+" << lane
+             << "<ow){long ix=ix0+(long)(" << lane << "UL*"
+             << stride_width
+             << "UL);if(ix>=0&&ix<(long)iw){ulong idx=((n*icn+ic)*ih+"
+                 "(ulong)iy)*iw+(ulong)ix;v.s"
+             << lane << "=x[idx];}}";
+    }
+    if (stride_width == 1) source << "}";
+    for (std::size_t channel = 0; channel < 4; ++channel) {
+      source << "if(oc0+" << channel
+             << "<ocn){float wt" << channel
+             << "=w[(((oc0+" << channel << ")*icn+ic)*khn+ky)*kwn+kx];a"
+             << channel
+             << "=fma(v,(float4)(wt" << channel << "),a" << channel
+             << ");}";
+    }
+    source << "}}}";
+    if (apply_silu) {
+      for (std::size_t channel = 0; channel < 4; ++channel) {
+        source << "a" << channel << "=a" << channel
+               << "/((float4)(1.0f)+exp(-a" << channel << "));";
+      }
+    }
+    for (std::size_t channel = 0; channel < 4; ++channel) {
+      source << "if(oc0+" << channel << "<ocn){";
+      for (std::size_t lane = 0; lane < 4; ++lane) {
+        source << "if(ox+" << lane
+               << "<ow){ulong yi=((n*ocn+oc0+" << channel
+               << ")*oh+oy)*ow+ox+" << lane << ";y[yi]=a" << channel
+               << ".s" << lane << ";}";
+      }
+      source << "}";
+    }
+    source << "}";
+  } else {
+  source << "__kernel void conv2d(__global const float* x,"
+             "__global const float* w,__global const float* b,"
+             "__global float* y,ulong total){"
+            "size_t gid=get_global_id(0);if(gid>=total)return;"
+         << "ulong ow=" << output_width << "UL,oh=" << output_height
+         << "UL,ocn=" << output_channels << "UL,iw=" << input_width
+         << "UL,ih=" << input_height << "UL,icn=" << input_channels
+         << "UL,icpg=" << input_channels / groups << "UL,ocpg="
+          << output_channels / groups << "UL,kh_n=" << kernel_height
+          << "UL,kw_n=" << kernel_width << "UL,blocks=" << blocks_x
+          << "UL;ulong block_x=gid%blocks;ulong ox=block_x*4;"
+             "ulong oy=(gid/blocks)%oh;ulong oc=(gid/(blocks*oh))%ocn;"
+             "ulong n=gid/(blocks*oh*ocn);ulong group=oc/ocpg;"
+             "long iy0=(long)(oy*"
+          << stride_height << "UL)-(long)" << pad_top
+          << "UL;float4 acc=(float4)(0.f);for(ulong ic=0;ic<icpg;++ic){"
+             "ulong global_ic=group*icpg+ic;for(ulong ky=0;ky<kh_n;++ky){"
+             "long iy=iy0+(long)(ky*"
+          << dilation_height
+          << "UL);if(iy<0||iy>=(long)ih)continue;for(ulong kx=0;kx<kw_n;++kx){"
+             "long ix0=(long)(ox*"
+          << stride_width << "UL)-(long)" << pad_left
+          << "UL+(long)(kx*" << dilation_width
+          << "UL);ulong wi=((oc*icpg+ic)*kh_n+ky)*kw_n+kx;"
+             "float4 values=(float4)(0.0f);";
+   if (stride_width == 1) {
+     source << "ulong xi=((n*icn+global_ic)*ih+(ulong)iy)*iw+(ulong)ix0;"
+               "if(ox+3<ow&&ix0>=0&&ix0+3<(long)iw&&(xi&3UL)==0){"
+               "values=vload4(0,x+xi);}else{";
+  }
+  for (size_t lane = 0; lane < 4; ++lane) {
+    source << "if(ox+" << lane << "<ow){long ix_lane" << lane
+           << "=ix0+(long)(" << lane << "UL*" << stride_width
+           << "UL);if(ix_lane" << lane << ">=0&&ix_lane" << lane
+           << "<(long)iw){ulong xi_lane" << lane
+           << "=((n*icn+global_ic)*ih+(ulong)iy)*iw+(ulong)ix_lane"
+           << lane << ";values.s" << lane << "=x[xi_lane" << lane
+           << "];}}";
+  }
+  if (stride_width == 1) source << "}";
+  source << "acc=fma(values,(float4)(w[wi]),acc);}}}acc+=b[oc];"
+         << (apply_silu ? "acc=acc/(1.0f+exp(-acc));" : "");
+  for (size_t lane = 0; lane < 4; ++lane) {
+    source << "if(ox+" << lane << "<ow){ulong yi=((n*ocn+oc)*oh+oy)*ow+ox+"
+           << lane << ";y[yi]=acc.s" << lane << ";}";
+   }
+   source << "}";
+  }
+  const std::string kernel_source = source.str();
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  const cl_program program =
+      cache.program_for(runtime, device, kernel_source);
+  cl_int status = CL_SUCCESS;
+  cl_kernel kernel =
+      runtime.kernel_for(program, kernel_source, "conv2d", &status);
+  const std::size_t input_bytes = input_count * sizeof(float);
+  const std::size_t weight_bytes = weight_count * sizeof(float);
+  const std::size_t bias_bytes = output_channels * sizeof(float);
+  const std::size_t output_bytes = output_count * sizeof(float);
+  std::vector<float> zero_bias;
+  if (bias == nullptr) {
+    zero_bias.assign(output_channels, 0.0F);
+    bias = zero_bias.data();
+  }
+  cl_mem input_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
+                           : nullptr;
+  bool weight_persistent = device.resident;
+  bool weight_recyclable = false;
+  cl_mem weight_buffer =
+      status == CL_SUCCESS
+          ? device.resident ? runtime.tensor_buffer(device, weights, weight_bytes, &status)
+          : runtime.constant_buffer(weights, weight_bytes, &status,
+                                    &weight_persistent, &weight_recyclable)
+          : nullptr;
+  const bool borrowed_bias = device.resident && zero_bias.empty();
+  bool bias_persistent = borrowed_bias;
+  bool bias_recyclable = false;
+  cl_mem bias_buffer =
+      status == CL_SUCCESS
+          ? borrowed_bias ? runtime.tensor_buffer(device, bias, bias_bytes, &status)
+          : runtime.constant_buffer(bias, bias_bytes, &status,
+                                    &bias_persistent, &bias_recyclable)
+          : nullptr;
+  cl_mem output_buffer =
+      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, output_bytes, &status)
+                           : nullptr;
+  cl_event upload_event = nullptr;
+  cl_event kernel_event = nullptr;
+  cl_event download_event = nullptr;
+  const auto cleanup = [&] {
+    if (runtime.async_uploads && status != CL_SUCCESS) {
+      clFinish(runtime.queue);
+      collect_kernel_profiles(runtime);
+    }
+    if (download_event) clReleaseEvent(download_event);
+    if (kernel_event) clReleaseEvent(kernel_event);
+    if (upload_event) clReleaseEvent(upload_event);
+    runtime.recycle_buffer(output_buffer, output_bytes);
+    if (!bias_persistent) {
+      if (bias_recyclable) runtime.recycle_buffer(bias_buffer, bias_bytes);
+      else if (bias_buffer) clReleaseMemObject(bias_buffer);
+    }
+    if (!weight_persistent) {
+      if (weight_recyclable) runtime.recycle_buffer(weight_buffer, weight_bytes);
+      else if (weight_buffer) clReleaseMemObject(weight_buffer);
+    }
+    runtime.recycle_buffer(input_buffer, input_bytes);
+    if (kernel) clReleaseKernel(kernel);
+  };
+  if (status != CL_SUCCESS || !kernel || !input_buffer || !weight_buffer ||
+      !bias_buffer || !output_buffer) {
+    cleanup();
+    throw std::runtime_error("OpenCL Conv2D kernel/buffer setup failed");
+  }
+  status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, 1, sizeof(weight_buffer), &weight_buffer);
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, 2, sizeof(bias_buffer), &bias_buffer);
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, 3, sizeof(output_buffer), &output_buffer);
+  const cl_ulong total = static_cast<cl_ulong>(work_count);
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, 4, sizeof(total), &total);
+  const auto upload_start = std::chrono::steady_clock::now();
+  if (status == CL_SUCCESS)
+    status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
+                                  input_bytes, input, 0, nullptr, &upload_event);
+  const auto upload_end = std::chrono::steady_clock::now();
+  const std::size_t local = 128;
+  const std::size_t global = gemm
+      ? ((output_height * output_width + 63) / 64) * (output_channels / (rows*8)) * local
+      : work_count;
+  if (status == CL_SUCCESS)
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                            gemm ? &local : nullptr, 0, nullptr, device.resident ? nullptr : &kernel_event);
+  if (device.resident && runtime.profiling_enabled && status == CL_SUCCESS)
+    runtime.pending_kernel_events.back().second = 1;
+  const auto download_start = std::chrono::steady_clock::now();
+  if (status == CL_SUCCESS)
+    status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
+                                 output_bytes, output, 0, nullptr,
+                                 &download_event);
+  const auto download_end = std::chrono::steady_clock::now();
+  if (status == CL_SUCCESS) {
+    ++runtime.conv_profile.calls;
+    if (pointwise_tiled) ++runtime.conv_profile.pointwise_calls;
+    const uint64_t upload_ns = event_duration_ns(upload_event);
+    runtime.conv_profile.upload_device_ns += upload_ns;
+    if (runtime.async_uploads) runtime.profile.upload_device_ns += upload_ns;
+    const uint64_t kernel_ns = event_duration_ns(kernel_event);
+    runtime.conv_profile.kernel_device_ns += kernel_ns;
+    runtime.profile.kernel_device_ns += kernel_ns;
+    runtime.conv_profile.download_device_ns +=
+        event_duration_ns(download_event);
+    runtime.conv_profile.upload_host_blocking_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(upload_end -
+                                                              upload_start)
+            .count());
+    runtime.conv_profile.download_host_blocking_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(download_end -
+                                                              download_start)
+            .count());
+  }
+  cleanup();
+  if (status != CL_SUCCESS) {
+    throw std::runtime_error("OpenCL Conv2D execution failed");
+  }
+}
+
+}  // namespace opencl_ep

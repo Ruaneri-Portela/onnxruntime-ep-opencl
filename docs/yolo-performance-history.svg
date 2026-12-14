@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="700" viewBox="0 0 1000 700" role="img" aria-labelledby="title desc">
+ <title id="title">YOLO e OCR — latência GPU-only em ms</title>
+ <desc id="desc">YOLO FP32 com protocolo 20+100: 74,05 ms na RTX 3050 e 171,30 ms na Iris Xe. WebGPU: 83,75 e 279,62 ms.</desc>
+ <rect width="1000" height="700" fill="#fff"/>
+ <style>text{font:14px 'Segoe UI',sans-serif;fill:#233044}.h{font-size:22px;font-weight:700}.s{font-size:12px;fill:#526078}.r{fill:#00766c}.i{fill:#3b5bbd}</style>
+ <text class="h" x="36" y="37">YOLO FP32 · da cópia por operador à memória residente</text>
+ <text class="s" x="36" y="61">Latência em ms · menor é melhor · escalas independentes por painel</text>
+ <rect class="r" x="725" y="49" width="14" height="12"/><text x="746" y="60">RTX 3050</text>
+ <rect class="i" x="842" y="49" width="14" height="12"/><text x="863" y="60">Iris Xe</text>
+ <g transform="translate(240 84)">
+  <g class="r">
+   <rect width="489" height="10"/><rect y="37" width="137" height="10"/><rect y="74" width="59" height="10"/>
+   <rect y="111" width="53" height="10"/><rect y="148" width="48" height="10"/><rect y="185" width="47" height="10"/>
+   <rect y="222" width="44.4" height="10"/><rect y="259" width="50.4" height="10"/>
+  </g>
+  <g class="i" transform="translate(0 12)">
+   <rect width="622" height="10"/><rect y="37" width="390" height="10"/><rect y="74" width="213" height="10"/>
+   <rect y="111" width="162" height="10"/><rect y="148" width="146" height="10"/><rect y="185" width="141" height="10"/>
+   <rect y="222" width="102.6" height="10"/><rect y="259" width="168" height="10"/>
+  </g>
+  <g transform="translate(-204 16)">
+   <text>Staging (controle)</text><text y="37">Residente</text><text y="74">Janela 3×3</text><text y="111">GEMM 32×64</text>
+   <text y="148">GEMM 64×64</text><text y="185">Acessos vetoriais</text><text y="222">OpenCL · 20+100</text><text y="259">WebGPU · 20+100</text>
+  </g>
+  <g transform="translate(630 16)">
+   <text>815 / 1036</text><text y="37">229 / 651</text><text y="74">99 / 354</text><text y="111">89 / 271</text>
+   <text y="148">81 / 243</text><text y="185">78 / 234</text><text y="222">74 / 171</text><text y="259">84 / 280</text>
+  </g>
+ </g>
+ <path d="M36 385H964" stroke="#d2dae5"/>
+ <text class="h" x="36" y="418">OpenCL · bateria de seis modelos</text>
+ <text class="s" x="36" y="440">Release K=8 · 20 execuções aquecidas · batch 1 · sem fallback CPU · RTX / Iris</text>
+ <g transform="translate(240 461)">
+  <g class="r">
+   <rect width="110" height="10"/><rect y="36" width="189" height="10"/><rect y="72" width="60" height="10"/>
+   <rect y="108" width="62" height="10"/><rect y="144" width="67" height="10"/><rect y="180" width="62" height="10"/>
+  </g>
+  <g class="i" transform="translate(0 12)">
+   <rect width="308" height="10"/><rect y="36" width="595" height="10"/><rect y="72" width="111" height="10"/>
+   <rect y="108" width="111" height="10"/><rect y="144" width="113" height="10"/><rect y="180" width="116" height="10"/>
+  </g>
+  <g transform="translate(-204 16)">
+   <text>YOLO FP32</text><text y="36">YOLO INT8 v3</text><text y="72">Vertical FP32</text>
+   <text y="108">Vertical INT8 v2</text><text y="144">Horizontal FP32</text><text y="180">Horizontal INT8 v2</text>
+  </g>
+  <g transform="translate(630 16)">
+   <text>67 / 187</text><text y="36">114 / 360</text><text y="72">36 / 67</text><text y="108">37 / 67</text>
+   <text y="144">41 / 68</text><text y="180">37 / 71</text>
+  </g>
+ </g>
+</svg>

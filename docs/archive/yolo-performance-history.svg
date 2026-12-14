@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="825" viewBox="0 0 1000 825" role="img" aria-labelledby="title desc">
+  <title id="title">Histórico por iteração da latência GPU-only do YOLO</title>
+  <desc id="desc">Iterações OpenCL em milissegundos. RTX 3050: inicial 1909, Conv tiled 732, AddSiLU 690, 697 e 715. Iris Xe: inicial 2119, Conv tiled 988, AddSiLU 1013, 1026 e 1080. Experimento host-pinned: 874 e 1002. WebGPU atual: 73,5 e 294,0.</desc>
+  <rect width="1000" height="825" fill="#fff"/>
+  <text x="55" y="40" font-family="Segoe UI,Arial,sans-serif" font-size="24" font-weight="700" fill="#172033">YOLO · histórico das iterações de desempenho</text>
+  <text x="55" y="66" font-family="Segoe UI,Arial,sans-serif" font-size="13" fill="#526078">GPU-only · médias aquecidas de 5 execuções (host-pinned: 2 rodadas × 5) · ms, menor é melhor</text>
+  <g stroke="#e3e8ef" stroke-width="1">
+    <line x1="135" y1="445" x2="930" y2="445"/><line x1="135" y1="380" x2="930" y2="380"/>
+    <line x1="135" y1="315" x2="930" y2="315"/><line x1="135" y1="250" x2="930" y2="250"/>
+    <line x1="135" y1="185" x2="930" y2="185"/><line x1="135" y1="120" x2="930" y2="120"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#667085" text-anchor="end">
+    <text x="126" y="449">0</text><text x="126" y="384">500</text><text x="126" y="319">1000</text>
+    <text x="126" y="254">1500</text><text x="126" y="189">2000</text><text x="126" y="124">2500</text>
+  </g>
+  <g stroke="#e4572e" stroke-width="2" stroke-dasharray="6 5">
+    <line x1="135" y1="435.4" x2="930" y2="435.4"/><line x1="135" y1="406.8" x2="930" y2="406.8"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="10" fill="#b33d1f">
+    <text x="785" y="431">WebGPU RTX 73,5</text><text x="785" y="402">WebGPU Iris 294,0</text>
+  </g>
+  <polyline points="180,196.8 350,349.8 520,355.3 690,354.4 790,352.0" fill="none" stroke="#2563eb" stroke-width="3"/>
+  <polyline points="180,169.5 350,316.6 520,313.3 690,311.6 790,304.6" fill="none" stroke="#15966a" stroke-width="3"/>
+  <g fill="#2563eb" stroke="#fff" stroke-width="2">
+    <circle cx="180" cy="196.8" r="6"/><circle cx="350" cy="349.8" r="6"/>
+    <circle cx="520" cy="355.3" r="6"/><circle cx="690" cy="354.4" r="6"/>
+    <circle cx="790" cy="352.0" r="6"/>
+  </g>
+  <g fill="#15966a" stroke="#fff" stroke-width="2">
+    <circle cx="180" cy="169.5" r="6"/><circle cx="350" cy="316.6" r="6"/>
+    <circle cx="520" cy="313.3" r="6"/><circle cx="690" cy="311.6" r="6"/>
+    <circle cx="790" cy="304.6" r="6"/>
+  </g>
+  <g fill="#fff" stroke-width="3">
+    <rect x="897" y="326.6" width="12" height="12" stroke="#2563eb"/>
+    <rect x="897" y="308.7" width="12" height="12" stroke="#15966a"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="10" font-weight="600">
+    <g fill="#1d4ed8">
+      <text x="160" y="188">1909</text><text x="334" y="340">732</text><text x="504" y="346">690</text>
+      <text x="674" y="345">697</text><text x="774" y="343">715</text><text x="912" y="337">874*</text>
+    </g>
+    <g fill="#087647">
+      <text x="160" y="160">2119</text><text x="334" y="307">988</text><text x="504" y="304">1013</text>
+      <text x="674" y="302">1026</text><text x="774" y="295">1080</text><text x="912" y="319">1002*</text>
+    </g>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="10" fill="#526078" text-anchor="middle">
+    <text x="180" y="469">Inicial</text><text x="350" y="469"><tspan x="350">Conv 1×1</tspan><tspan x="350" dy="13">tiled</tspan></text>
+    <text x="520" y="469"><tspan x="520">AddSiLU</tspan><tspan x="520" dy="13">rodada 1</tspan></text>
+    <text x="690" y="469"><tspan x="690">AddSiLU</tspan><tspan x="690" dy="13">repetição 1</tspan></text>
+    <text x="790" y="469"><tspan x="790">AddSiLU</tspan><tspan x="790" dy="13">repetição 2</tspan></text>
+    <text x="903" y="469"><tspan x="903">Host-pinned*</tspan><tspan x="903" dy="13">experimental</tspan></text>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#344054">
+    <line x1="145" y1="520" x2="175" y2="520" stroke="#2563eb" stroke-width="3"/><circle cx="160" cy="520" r="4" fill="#2563eb"/><text x="183" y="524">OpenCL RTX 3050</text>
+    <line x1="335" y1="520" x2="365" y2="520" stroke="#15966a" stroke-width="3"/><circle cx="350" cy="520" r="4" fill="#15966a"/><text x="373" y="524">OpenCL Iris Xe</text>
+    <line x1="520" y1="520" x2="550" y2="520" stroke="#e4572e" stroke-width="2" stroke-dasharray="6 4"/><text x="558" y="524">WebGPU referência atual</text>
+  </g>
+  <text x="55" y="560" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#667085">* Host-pinned é A/B experimental: ~7,5% pior na RTX e ~2,3% melhor na Iris; não é ganho promovido.</text>
+  <text x="55" y="584" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">A/B recentes (médias, ms): elementwise linear 789 / 1114; Conv channel-tiled 957 / 1428 (RTX / Iris).</text>
+  <text x="55" y="606" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Buffers residentes: alocação e isolamento testados em ambas GPUs; ainda sem integração ORT ou latência YOLO.</text>
+  <text x="55" y="628" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Repetição YOLO após adicionar infraestrutura (sem uso pelo EP): RTX 793 ms / Iris 1081 ms.</text>
+  <text x="55" y="650" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Alocador ORT ainda não anunciado: controle YOLO RTX 697 ms / Iris 1099 ms; sem ganho atribuído.</text>
+  <text x="55" y="672" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Add residente fora do ORT; controle YOLO após filtro GPU: RTX 1052 ms / Iris 1470 ms.</text>
+  <text x="55" y="694" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Transferência ORT CPU↔GPU: teste direto passou em ambas; ainda sem registro no EP ou benchmark YOLO.</text>
+  <text x="55" y="716" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Modo experimental ORT: dois Adds residentes passaram em ambas GPUs; YOLO ainda não usa esse modo.</text>
+  <text x="55" y="738" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Add/Sub/Mul/Div residentes: smokes passaram; controle YOLO padrão RTX 704 ms / Iris 1265 ms.</text>
+  <text x="55" y="760" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Sigmoid e Add→Sigmoid residentes passaram nas duas GPUs; sem nova medição de latência YOLO.</text>
+  <text x="55" y="782" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#526078">Transpose residente passou; controle YOLO padrão RTX 845 ms / Iris 1086 ms (não é YOLO residente).</text>
+</svg>

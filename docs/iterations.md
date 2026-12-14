@@ -1,0 +1,79 @@
+# Diário de otimização
+
+[English version](iterations.en.md)
+
+[Resultados atuais](yolo-performance.md) · [Gráfico](yolo-performance-history.svg)
+
+Tempos em ms no formato RTX / Iris. Cada linha é uma rodada ou conjunto
+identificado; diferenças entre processos podem incluir variação de clocks.
+
+| YOLO FP32 | RTX / Iris | Observação |
+|---|---:|---|
+| Staging por callback | 815,26 / 1036,36 | Controle local; 376 uploads e 293 leituras no perfil anterior |
+| Buffers residentes | 228,93 / 650,79 | 1 upload e 4 leituras; WebGPU 102,82 / 293,21 |
+| Conv 3×3 com janela deslizante | 98,71 / 354,38 | Mesmos 278 kernels |
+| Conv 1×1 linear de 8 canais | 129,00 / 345,08 | Experimento; WebGPU 76,55 / 318,08 |
+| GEMM implícita | 113,59 / 281,01 | Memória local, tile 32 × 64 |
+| GEMM só 1×1 | 143,39 / 338,32 | Variação de carga elevada |
+| GEMM só 3×3 | 159,77 / 329,38 | Idem |
+| GEMM ambas | 88,76 / 270,61 | Repetição |
+| GEMM desligada | 95,52 / 355,14 | Controle |
+| GEMM 64 × 64 | 80,59 / 243,27 | WebGPU 170,53 / 292,53; só 5 medições |
+| Acessos vetoriais A1, A2 | 77,36 / 231,02; 79,05 / 237,92 | 20 por rodada; WebGPU 75,11 / 268,23 e 75,23 / 268,63 |
+| Runner de modelos | 76,38 / 227,10 | Novo runner com entrada Misa |
+| Bias após a soma | 75,57 / — | Diagnóstico NVIDIA |
+| GEMM em entradas ímpares | 61,27 / 173,54 | Primeira bateria após ajuste |
+| Cache de kernels | 65,76 / 181,46 | Continua experimental |
+| Repetição após ajuste LSTM | 63,08 / 201,15 | LSTM não é usado pelo YOLO |
+| Bateria de 20 A1, A2 | 67,01 / 185,07; 67,90 / 199,78 | WebGPU 81,24 / 320,02 e 95,70 / 324,93 |
+| Release, antes do cache de pesos | 67,28 / 186,00 | 20 inferências |
+| Release, após o cache | 66,73 / 186,55 | Controle FP32 |
+| ABBA Release K=8 | 66,90 / 190,83; 99,33 / 200,10 | WebGPU 82,17 / 326,18 e 81,21 / 336,66 |
+| K=8, 16, 32 | 74,05 / 185,56; 66,00 / 189,54; 64,77 / 242,84 | 5 inferências por teste |
+| K=16, 8 | 62,55 / 199,73; 109,24 / 188,59 | K=32 regressivo na Iris |
+| ABBA Release K=16 RTX e K=8 Iris | 91,57 / 191,28; 69,16 / 189,07 | Resultado curto, alta variância |
+| Protocolo 20+100, K=8 | 74,05 / 171,30 | WebGPU 83,75 / 279,62; [comparação atual](yolo-performance.md) |
+
+### OCR e INT8
+
+O diagnóstico expôs intermediários em cópias temporárias dos modelos. Uma
+diferença de arredondamento em AveragePool mudava a quantização posterior.
+Foram ajustadas a ordem das somas em colunas, acumulações em blocos,
+aplicação do bias e divisão com correção de resíduo por FMA.
+Os benchmarks com erro numérico não contam como ganho.
+
+| Etapa | Vertical FP32 | Vertical INT8 | YOLO INT8 |
+|---|---:|---:|---:|
+| Antes da correção final Intel | 40,81 / 79,28 | 46,97 / 91,90 | 121,29 / falhou |
+| Q/DQ e cache | 54,32 / 81,46 | 55,99 / 86,80 | 167,80 / 329,44 |
+| Projeções LSTM paralelas | 37,38 / 78,91 | 42,96 / 75,64 | 137,06 / 318,79 |
+| Sem duplicação de DQ, 20 medições | 36,89 / 67,69 | 46,05 / 81,13 | 135,95 / 316,68 |
+| Release sem cache de pesos | 37,90 / 71,93 | 41,27 / 91,56 | 190,47 / 328,57 |
+| Release com cache de pesos | 36,23 / 67,39 | 37,28 / 67,27 | 114,33 / 360,43 |
+
+No horizontal, o Release mediu 36,10 / 67,02 em FP32 e 38,54 / 77,49
+em INT8 antes do cache. Depois: 40,51 / 68,30 e 37,42 / 70,55.
+O cache remove 284 despachos no YOLO INT8 e 72 em cada OCR INT8. Na Iris,
+o tempo do YOLO INT8 aumentou nessa comparação; não se pode inferir ganho
+de latência apenas pela redução de comandos. Para repetir com menor consumo
+de memória: `OPENCL_EP_DECODE_ONCE=0` e `benchmark_assets.ps1 -OnlyInt8`.
+
+O número de kernels caiu de 1.780 para 1.382 no YOLO quantizado. O perfil
+OCR passou de 839 para 841 kernels FP32 com duas preparações LSTM e de
+1.020 para 990 no INT8 após remover a duplicação de DQ. O número de comandos
+por si só não determina a latência.
+
+### Falha do tile K=16 na NVIDIA
+
+Com K=16 na RTX, a leitura falhou após 300 inferências aquecidas
+(`OpenCL resident download failed: -5`). O log do Windows registrou
+`Graphics SM Warp Exception ... Illegal Instruction Encoding` no
+`nvlddmkm`. O tile foi revertido para K=8 e o protocolo de 800 inferências
+passou. [Saída incompleta](guide-k16-incomplete.txt) preservada; causa não
+isolada entre tile, driver e carga.
+
+### Arquivo anterior ao modo residente
+
+- [Primeiro plugin](archive/first-plugin.md)
+- [Relatório histórico de operadores, testes e staging](archive/host-staging.md)
+- [Gráfico das primeiras iterações](archive/yolo-performance-history.svg)
