@@ -43,3 +43,9 @@ Research references (hardware principles; CUDA/Metal/SYCL-specific features are 
 - Apple: https://developer.apple.com/videos/play/tech-talks/10580/ — balance threadgroup memory and register occupancy. G16/G16S M4 Pro: test direct and tiled rather than relying on Metal-only features.
 
 Benchmark selection per operation, shape, driver and device: 20 warmups, 100 timed iterations; compare medians and p95 with baseline and CPU numerics, track kernel private/local memory, bytes and thermal stability. Evaluate small, irregular and large dimensions, including odd K, border/stride, tails, batch, group, optional bias/SiLU. No claim of optimum before device measurements. Standalone syntax checker: python3 src/kernels/check_syntax.py (clang required).
+
+### Additional memory/occupancy candidates
+
+- conv3x3_slide.c (all families): for four adjacent stride-1 outputs, the full interior row uses one float4 load plus at most two scalar halo loads, constructing shifted vectors in registers. The previous direct variant can load up to three overlapping float4 vectors per row. This reduces explicit overlapping loads, not a measured DRAM reduction. Compare both against implicit GEMM; likely more attractive at small channel counts or low occupancy and on VLIW/mobile GPUs. Handles odd widths and padding; do not use for grouped, stride-2 or dilated conv.
+- NVIDIA gemm_splitk.c: independent K slices, no atomic accumulation, explicit scratch [batches,splits,M,N]. Partial global (ceil(N/TP)*TX,ceil(M/TC)*TY,batches*splits), local (TX,TY,1); finalize global (N*M,batches) after partial completion. Keep splits small (1/2/4/8), require positive splits, disjoint allocations and checked products. Use only when normal GEMM underfills the GPU and scratch cost is justified. This is separate from gemv_splitk.c. Summation order differs; test numerical tolerance.
+- The old production kernels and build/dispatch are untouched. Syntax tests are not device-level validation.
