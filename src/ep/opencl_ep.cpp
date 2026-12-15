@@ -1388,9 +1388,13 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         for (const auto index : self->split_context_output_indices)
           if (index == SIZE_MAX) --expected_outputs;
       }
+      const bool debug_extra_outputs =
+          std::getenv("OPENCL_EP_DUMP_EXTRA") != nullptr && !self->split;
       if (!self->dynamic_lstm && !self->dynamic_gridsample &&
           (input_arity_mismatch ||
-           context.GetOutputCount() != expected_outputs)) {
+           (context.GetOutputCount() != expected_outputs &&
+            !(debug_extra_outputs &&
+              context.GetOutputCount() > expected_outputs)))) {
         std::ostringstream message;
         message << "OpenCL operator arity mismatch: op="
                 << static_cast<int>(self->op)

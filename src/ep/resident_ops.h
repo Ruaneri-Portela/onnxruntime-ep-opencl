@@ -179,7 +179,12 @@ struct ResidentOp {
   std::vector<int64_t> split_sizes;
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
-    if (dynamic_split ? ctx.GetOutputCount() == 0 : ctx.GetOutputCount() != 1)
+    // Extra outputs are graph outputs added for debugging; they alias the
+    // primary output and are filled after dispatch (see OPENCL_EP_DUMP_EXTRA).
+    const bool extra_outputs =
+        std::getenv("OPENCL_EP_DUMP_EXTRA") != nullptr;
+    if (dynamic_split ? ctx.GetOutputCount() == 0
+                      : (ctx.GetOutputCount() != 1 && !extra_outputs))
       throw std::runtime_error("Unexpected resident output count");
     const size_t context_input_count = ctx.GetInputCount();
     const size_t logical_input_count = input_map.empty() ? context_input_count : input_map.size();
@@ -1858,6 +1863,25 @@ struct ResidentOp {
           info.GetElementCount() * tensor_element_size(info.GetElementType());
       if (bytes)
         read_resident_buffer(device, output_buffer, output_data, bytes);
+    }
+    if (extra_outputs && ctx.GetOutputCount() > 1) {
+      const auto info = output.GetTensorTypeAndShapeInfo();
+      const auto bytes =
+          info.GetElementCount() * tensor_element_size(info.GetElementType());
+      std::vector<unsigned char> staging(bytes);
+      if (bytes)
+        read_resident_buffer(device, output_buffer, staging.data(), bytes);
+      for (size_t index = 1; index < ctx.GetOutputCount(); ++index) {
+        auto extra = ctx.GetOutput(index, output_shape);
+        void* extra_data = extra.GetTensorMutableRawData();
+        if (bytes == 0) continue;
+        cl_mem extra_buffer = static_cast<cl_mem>(extra_data);
+        if (is_resident_buffer(device, extra_buffer)) {
+          write_resident_buffer(device, extra_buffer, staging.data(), bytes);
+        } else {
+          std::memcpy(extra_data, staging.data(), bytes);
+        }
+      }
     }
   }
 };
