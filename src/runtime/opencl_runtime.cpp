@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <initializer_list>
 #include <stdexcept>
@@ -568,6 +569,10 @@ struct RuntimeCache {
         }
       }
       if (program) clReleaseProgram(program);
+      if (const char* dump = std::getenv("OPENCL_EP_DUMP_SOURCE")) {
+        std::ofstream out(dump);
+        out << source;
+      }
       throw std::runtime_error("OpenCL cache: program build failed: " +
                                build_log);
     }
