@@ -6,6 +6,7 @@
 #include <memory>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace opencl_ep {
 inline size_t tensor_element_size(ONNXTensorElementDataType type) {
@@ -292,6 +293,98 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       }
     )"+plan.source;
   }
+  return plan;
+}
+
+// Consecutive single-consumer elementwise nodes compile to one kernel.
+inline bool chainable_op(const std::string& op) {
+  static const std::unordered_set<std::string> ops{
+      "Add","Sub","Mul","Div","Tanh","Sigmoid","Relu","Sqrt"};
+  return ops.count(op) != 0;
+}
+
+inline std::string chain_expression(const std::string& op,
+                                    const std::vector<std::string>& in) {
+  if (op=="Add") return "("+in[0]+"+"+in[1]+")";
+  if (op=="Sub") return "("+in[0]+"-"+in[1]+")";
+  if (op=="Mul") return "("+in[0]+"*"+in[1]+")";
+  if (op=="Div") return "("+in[0]+"/"+in[1]+")";
+  if (op=="Tanh") return "tanh("+in[0]+")";
+  if (op=="Sigmoid") return "(1.f/(1.f+exp(-"+in[0]+")))";
+  if (op=="Relu") return "fmax("+in[0]+",0.f)";
+  if (op=="Sqrt") return "sqrt("+in[0]+")";
+  return {};
+}
+
+// `slots` maps each partition input name to its kernel argument index.
+inline ResidentOp make_chain_op(
+    const std::vector<Ort::ConstNode>& nodes,
+    const std::unordered_map<std::string, std::size_t>& slots) {
+  ResidentOp plan;
+  if (nodes.size() < 2 || nodes.size() > 4) return {};
+  const auto shape = [](const Ort::ConstValueInfo& v) {
+    return v.TypeInfo().GetTensorTypeAndShapeInfo().GetShape();
+  };
+  const auto type = [](const Ort::ConstValueInfo& v) {
+    return v.TypeInfo().GetTensorTypeAndShapeInfo().GetElementType();
+  };
+  constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  plan.shape = shape(nodes[0].GetOutputs()[0]);
+  plan.global = 1;
+  for (auto d : plan.shape) {
+    if (d <= 0 || plan.global > size_t(INT32_MAX / d)) return {};
+    plan.global *= static_cast<size_t>(d);
+  }
+  std::unordered_map<std::string, std::string> values;
+  std::ostringstream body;
+  std::vector<const Ort::ConstNode*> pending;
+  for (const auto& node : nodes) pending.push_back(&node);
+  std::string last_output;
+  while (!pending.empty()) {
+    bool progress = false;
+    for (size_t index = 0; index < pending.size() && !progress; ++index) {
+      const auto& node = *pending[index];
+      bool ready = true;
+      for (const auto& input : node.GetInputs()) {
+        if (!input) { ready = false; break; }
+        if (values.count(input.GetName())) continue;
+        const auto found = slots.find(input.GetName());
+        if (found == slots.end() || shape(input) != plan.shape ||
+            type(input) != fp) {
+          ready = false;
+          break;
+        }
+        values[input.GetName()] = "i" + std::to_string(found->second);
+      }
+      if (!ready) continue;
+      std::vector<std::string> in;
+      for (const auto& input : node.GetInputs())
+        in.push_back(values[input.GetName()]);
+      const auto outputs = node.GetOutputs();
+      if (outputs.empty() || !outputs[0] ||
+          shape(outputs[0]) != plan.shape)
+        return {};
+      const std::string expression =
+          chain_expression(node.GetOperatorType(), in);
+      if (expression.empty()) return {};
+      const std::string name = "n" + std::to_string(values.size());
+      body << "float " << name << "=" << expression << ";";
+      last_output = outputs[0].GetName();
+      values[last_output] = name;
+      pending.erase(pending.begin() + index);
+      progress = true;
+    }
+    if (!progress) return {};
+  }
+  std::string args;
+  for (std::size_t slot = 0; slot < slots.size(); ++slot)
+    args += "__global const float* i" + std::to_string(slot) + ",";
+  plan.source = "__kernel void apply(" + args + "__global float* y){" +
+                "uint i=get_global_id(0);" + body.str() + "y[i]=" +
+                values[last_output] + ";}";
+  plan.slots.resize(slots.size());
+  for (std::size_t slot = 0; slot < slots.size(); ++slot)
+    plan.slots[slot] = slot;
   return plan;
 }
 } // namespace opencl_ep

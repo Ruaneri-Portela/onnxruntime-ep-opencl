@@ -38,6 +38,7 @@ between processes may include clock variation.
 | Double-buffered local memory | ~55.5 / ~188 | Neutral within noise; `OPENCL_EP_PIPELINE=0` by default |
 | float4 loads in Gemm/MatMul | ~41.6 / — | A/B 41.6 vs 43.75 ms; within noise, kept |
 | Winograd F(2×2,3×3) | ratio 0.925 | 5 pairs on the RTX; ~8% slower, opt-in |
+| Elementwise chains | 43.85 / 84.87 | Control 37.21 / 87.82; opt-in |
 
 The RTX 3050 ran at 1740 MHz (max 2100) and 16–22 W under load, at
 59–64 °C. Process-to-process variation reached tens of percent in OCR and

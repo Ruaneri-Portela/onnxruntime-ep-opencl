@@ -103,6 +103,9 @@ double-buffered local memory in GEMM (neutral in measurements; off by default).
 `OPENCL_EP_WINOGRAD=1` enables Winograd F(2×2,3×3) for 3×3 stride-1 Conv with
 groups=1, off by default and never applied to quantized graphs. See
 [analysis and result](winograd.en.md).
+`OPENCL_EP_CHAIN=1` fuses chains of up to 4 consecutive elementwise nodes
+(Add/Sub/Mul/Div/Tanh/Sigmoid/Relu/Sqrt) of equal shape into one kernel.
+Off by default: slower on the RTX and slightly better on the Iris.
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.

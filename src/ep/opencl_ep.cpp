@@ -2240,6 +2240,52 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
         OrtStatus* result = ep.factory_.ep_api_.EpGraphSupportInfo_AddNodesToFuse(
             support_info, nodes_to_fuse, 1, nullptr);
         if (result != nullptr) return result;
+        fused_node_ids.insert(node.GetId());
+      }
+    }
+    if (ep.device_.resident) {
+      // Fuse consecutive single-consumer elementwise nodes into one kernel.
+      const char* chain_setting = std::getenv("OPENCL_EP_CHAIN");
+      const auto shape_of = [](const Ort::ConstValueInfo& v) {
+        return v.TypeInfo().GetTensorTypeAndShapeInfo().GetShape();
+      };
+      for (const auto& first : nodes) {
+        if (!chain_setting || std::string(chain_setting) != "1") break;
+        if (fused_node_ids.count(first.GetId()) != 0 ||
+            !opencl_ep::chainable_op(first.GetOperatorType()))
+          continue;
+        std::vector<int64_t> common = shape_of(first.GetOutputs()[0]);
+        if (common.empty()) continue;
+        bool compatible = true;
+        for (const auto& input : first.GetInputs())
+          if (!input || shape_of(input) != common) compatible = false;
+        if (!compatible) continue;
+        std::vector<const OrtNode*> chain{static_cast<const OrtNode*>(first)};
+        const Ort::ConstNode* current = &first;
+        while (chain.size() < 4) {
+          const auto outputs = current->GetOutputs();
+          if (outputs.size() != 1 || outputs[0] == nullptr ||
+              graph_outputs.count(outputs[0].GetName()))
+            break;
+          const auto consumers = outputs[0].GetConsumers();
+          if (consumers.size() != 1) break;
+          const auto& next = consumers[0].node;
+          if (fused_node_ids.count(next.GetId()) != 0 ||
+              !opencl_ep::chainable_op(next.GetOperatorType()) ||
+              shape_of(next.GetOutputs()[0]) != common)
+            break;
+          for (const auto& input : next.GetInputs())
+            if (!input || shape_of(input) != common) compatible = false;
+          if (!compatible) break;
+          chain.push_back(static_cast<const OrtNode*>(next));
+          current = &next;
+        }
+        if (chain.size() < 2) continue;
+        auto* error = ep.factory_.ep_api_.EpGraphSupportInfo_AddNodesToFuse(
+            support_info, chain.data(), chain.size(), nullptr);
+        if (error) return error;
+        for (const auto* node : chain)
+          fused_node_ids.insert(Ort::ConstNode(node).GetId());
       }
     }
     return nullptr;
@@ -2314,6 +2360,35 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           !is_conv_silu && nodes.size() == 2 &&
           (silu_fusion(nodes[0], nodes[1], silu_shape) ||
            silu_fusion(nodes[1], nodes[0], silu_shape));
+      opencl_ep::ResidentOp chain_plan;
+      if (ep.device_.resident && nodes.size() >= 2 && !qdq && !is_conv_silu &&
+          !is_add_silu && !is_silu) {
+        bool all_chainable = true;
+        for (const auto& node : nodes)
+          if (!opencl_ep::chainable_op(node.GetOperatorType()))
+            all_chainable = false;
+        if (all_chainable) {
+          std::unordered_map<std::string, size_t> slots;
+          const auto inputs = Ort::ConstNode(fused_nodes[i]).GetInputs();
+          for (size_t j = 0; j < inputs.size(); ++j)
+            slots.emplace(inputs[j].GetName(), j);
+          chain_plan = opencl_ep::make_chain_op(nodes, slots);
+          if (chain_plan.global == 0 && std::getenv("OPENCL_EP_TRACE")) {
+            std::fprintf(stderr, "Chain compile failed:");
+            for (const auto& node : nodes)
+              std::fprintf(stderr, " %s", node.GetOperatorType().c_str());
+            std::fprintf(stderr, " inputs=%zu\n", inputs.size());
+            for (const auto& input : inputs) {
+              std::fprintf(stderr, "  %s:",
+                           input.GetName().c_str());
+              for (auto d : input.TypeInfo().GetTensorTypeAndShapeInfo().GetShape())
+                std::fprintf(stderr, " %lld", static_cast<long long>(d));
+              std::fprintf(stderr, "\n");
+            }
+          }
+        }
+      }
+      const bool is_chain = chain_plan.global != 0;
       size_t concat_axis = 0;
       std::vector<std::vector<int64_t>> concat_inputs;
       std::vector<size_t> concat_axis_lengths;
@@ -2448,7 +2523,8 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
                          unsqueeze_axes);
       if (!is_concat && !is_maxpool && !is_elementwise && !is_silu &&
           !is_conv && !valid_conv_silu && !is_split && !is_resize &&
-          !is_softmax && !is_reshape && !is_transpose && !is_unsqueeze) {
+          !is_softmax && !is_reshape && !is_transpose && !is_unsqueeze &&
+          !is_chain) {
         return status(ep.api_, ORT_EP_FAIL,
                       "OpenCL elementwise compile received an unsupported graph");
       }
@@ -2578,6 +2654,9 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
         info->maxpool_kernel = std::move(pool_kernel);
         info->maxpool_strides = std::move(pool_strides);
         info->maxpool_pads = std::move(pool_pads);
+      } else if (is_chain) {
+        info->compiled_shape = chain_plan.shape;
+        info->extra = std::move(chain_plan);
       } else {
         info->compiled_shape = std::move(ew_output_shape);
         info->elementwise_lhs_shape = std::move(ew_lhs_shape);

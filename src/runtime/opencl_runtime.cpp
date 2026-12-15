@@ -107,10 +107,12 @@ struct CachedDeviceRuntime {
   std::size_t constant_bytes{};
 
   cl_ulong max_allocation{};
+  cl_device_id device_id{};
   std::size_t pool_limit = 256U * 1024U * 1024U;
 
   explicit CachedDeviceRuntime(cl_device_id device)
-      : max_allocation(device_value<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE)) {
+      : max_allocation(device_value<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE)),
+        device_id(device) {
     if (!max_allocation) throw std::runtime_error("Cannot determine OpenCL allocation limit");
     if (const char* setting = std::getenv("OPENCL_EP_POOL_MB")) {
       const char* end = setting + std::strlen(setting);
@@ -504,6 +506,15 @@ struct RuntimeCache {
                          const std::string& source) {
     const auto found = runtime.programs.find(source);
     if (found != runtime.programs.end()) return found->second;
+    const char* trace = std::getenv("OPENCL_EP_TRACE_KERNELS");
+    if (trace != nullptr && std::string(trace) == "1") {
+      std::string head = source.substr(0, 220);
+      for (char& c : head)
+        if (c == '\n' || c == '\r') c = ' ';
+      std::fprintf(stderr, "PROG hash=%zx len=%zu src=%s\n",
+                   std::hash<std::string>{}(source), source.size(),
+                   head.c_str());
+    }
     const char* source_ptr = source.c_str();
     const std::size_t source_size = source.size();
     cl_int status = CL_SUCCESS;
@@ -684,8 +695,26 @@ void dispatch_resident(const DeviceInfo& device, const std::string& source,
   std::unique_ptr<_cl_kernel, decltype(&clReleaseKernel)> owner(kernel, clReleaseKernel);
   for (cl_uint i = 0; i < buffers.size() && !error; ++i)
     error = clSetKernelArg(kernel, i, sizeof(cl_mem), &buffers[i]);
+  cl_event kernel_event = nullptr;
+  const char* trace_setting = std::getenv("OPENCL_EP_TRACE_KERNELS");
+  const bool trace =
+      trace_setting != nullptr && std::string(trace_setting) == "1";
   if (!error) error = profiled_kernel(runtime, kernel, 1, nullptr, &global,
-                                     local ? &local : nullptr, 0, nullptr, nullptr);
+                                     local ? &local : nullptr, 0, nullptr,
+                                     trace ? &kernel_event : nullptr);
+  if (kernel_event != nullptr) {
+    if (clWaitForEvents(1, &kernel_event) == CL_SUCCESS) {
+      cl_ulong private_bytes = 0;
+      clGetKernelWorkGroupInfo(kernel, runtime.device_id,
+                               CL_KERNEL_PRIVATE_MEM_SIZE,
+                               sizeof(private_bytes), &private_bytes, nullptr);
+      std::fprintf(stderr, "KERNEL hash=%zx global=%zu priv=%llu ms=%.3f\n",
+                   std::hash<std::string>{}(source), global,
+                   static_cast<unsigned long long>(private_bytes),
+                   static_cast<double>(event_duration_ns(kernel_event)) / 1e6);
+    }
+    clReleaseEvent(kernel_event);
+  }
   if (error) throw std::runtime_error("Resident kernel failed: " + std::to_string(error));
 }
 
@@ -2258,6 +2287,7 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   const bool rows16 = output_channels % 128 == 0 &&
       (rows_setting ? std::string(rows_setting) == "16" : device.vendor_id == 0x10de);
   const int rows = rows16 ? 16
+      : (rows_setting && std::string(rows_setting) == "2") ? 2
       : (!wide_setting || *wide_setting != '0') && output_channels % 64 == 0 ? 8 : 4;
   const bool blocked = device.blocked_sums && weight_count / output_channels > 128;
   const unsigned block_k = output_height * output_width <= 64 ? 256 : 128;
@@ -2271,8 +2301,11 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     throw std::invalid_argument("OpenCL Conv2D output is too large");
   }
   const auto* tile_pos_setting = std::getenv("OPENCL_EP_TILE_POS");
-  const int tile_pos =
-      tile_pos_setting && std::string(tile_pos_setting) == "128" ? 128 : 64;
+  int tile_pos = 64;
+  if (tile_pos_setting) {
+    if (std::strcmp(tile_pos_setting, "128") == 0) tile_pos = 128;
+    else if (std::strcmp(tile_pos_setting, "32") == 0) tile_pos = 32;
+  }
   const int tile_lanes = tile_pos * 2;
   std::ostringstream source;
   if (gemm) {
@@ -2283,6 +2316,7 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       if (std::strcmp(depth_setting,"32")==0) requested=32;
       if (std::strcmp(depth_setting,"16")==0) requested=16;
       if (std::strcmp(depth_setting,"8")==0) requested=8;
+      if (std::strcmp(depth_setting,"4")==0) requested=4;
     }
     const int depth = input_channels % requested == 0 ? requested : 8;
     const auto* pipeline_setting = std::getenv("OPENCL_EP_PIPELINE");
@@ -2649,10 +2683,40 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       ? ((output_height * output_width + tile_pos - 1) / tile_pos) *
             (output_channels / (rows * 8)) * local
       : work_count;
+  const char* trace_setting = std::getenv("OPENCL_EP_TRACE_KERNELS");
+  const bool trace =
+      trace_setting != nullptr && std::string(trace_setting) == "1";
   if (status == CL_SUCCESS)
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
-                            gemm ? &local : nullptr, 0, nullptr, device.resident ? nullptr : &kernel_event);
-  if (device.resident && runtime.profiling_enabled && status == CL_SUCCESS)
+                            gemm ? &local : nullptr, 0, nullptr,
+                            trace ? &kernel_event
+                                  : (device.resident ? nullptr : &kernel_event));
+  if (trace && kernel_event != nullptr) {
+    if (clWaitForEvents(1, &kernel_event) == CL_SUCCESS) {
+      cl_ulong private_bytes = 0;
+      clGetKernelWorkGroupInfo(kernel, runtime.device_id,
+                               CL_KERNEL_PRIVATE_MEM_SIZE,
+                               sizeof(private_bytes), &private_bytes, nullptr);
+      std::string signature = source.str();
+      const auto begin = signature.find("const uint");
+      if (begin != std::string::npos) {
+        const auto end = signature.find(';', begin);
+        signature = signature.substr(
+            begin, end == std::string::npos ? 140 : end - begin);
+      } else if (signature.size() > 140) {
+        signature.resize(140);
+      }
+      for (char& c : signature)
+        if (c == '\n' || c == '\r') c = ' ';
+      std::fprintf(stderr,
+                   "CONV global=%zu local=%zu priv=%llu ms=%.3f %s\n", global,
+                   local, static_cast<unsigned long long>(private_bytes),
+                   static_cast<double>(event_duration_ns(kernel_event)) / 1e6,
+                   signature.c_str());
+    }
+  }
+  if (!trace && device.resident && runtime.profiling_enabled &&
+      status == CL_SUCCESS)
     runtime.pending_kernel_events.back().second = 1;
   const auto download_start = std::chrono::steady_clock::now();
   if (status == CL_SUCCESS)
