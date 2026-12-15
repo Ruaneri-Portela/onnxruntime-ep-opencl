@@ -98,6 +98,10 @@ int main(int argc, char** argv) {
       options.AddConfigEntry("session.disable_qdq_constant_folding","1");
     }
     const bool ocr = argc == 8 && std::string(argv[7]) == "ocr";
+    if (const char* batch = std::getenv("MISA_BATCH")) {
+      Ort::ThrowOnError(api->AddFreeDimensionOverrideByName(
+          options, "batch", std::atoi(batch)));
+    }
     if (ocr) {
       Ort::ThrowOnError(api->AddFreeDimensionOverrideByName(options, "batch", 1));
       options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);

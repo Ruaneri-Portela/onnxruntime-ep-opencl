@@ -1095,6 +1095,62 @@ static bool dynamic_gemm_enabled() {
   return setting == nullptr || std::string(setting) != "0";
 }
 
+static bool dynamic_lstm_node(const Ort::ConstNode& node,
+                              std::size_t* input_size) {
+  if (node.GetOperatorType() != "LSTM" ||
+      (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx"))
+    return false;
+  const auto inputs = node.GetInputs();
+  const auto outputs = node.GetOutputs();
+  if (inputs.size() < 6 || inputs.size() > 7 || outputs.empty() || !outputs[0])
+    return false;
+  for (int i = 0; i < 4; ++i)
+    if (!inputs[static_cast<size_t>(i)]) return false;
+  const size_t h = inputs.size() - 2;
+  if (inputs[h] == nullptr || inputs[h + 1] == nullptr) return false;
+  const auto tensor = [](const Ort::ConstValueInfo& value) {
+    return value.TypeInfo().GetTensorTypeAndShapeInfo();
+  };
+  constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  const auto x = tensor(inputs[0]);
+  const auto w = tensor(inputs[1]);
+  const auto r = tensor(inputs[2]);
+  const auto b = tensor(inputs[3]);
+  if (x.GetElementType() != fp || w.GetElementType() != fp ||
+      r.GetElementType() != fp || b.GetElementType() != fp)
+    return false;
+  const auto xs = x.GetShape();
+  const auto ws = w.GetShape();
+  const auto rs = r.GetShape();
+  const auto bs = b.GetShape();
+  if (xs.size() != 3 || ws.size() != 3 || rs.size() != 3 || bs.size() != 2)
+    return false;
+  if (ws[0] != 2 || ws[1] != 1024 || rs[0] != 2 || rs[1] != 1024 ||
+      rs[2] != 256 || bs[0] != 2 || bs[1] != 2048)
+    return false;
+  if ((xs[0] > 0 && xs[0] != 26) || (xs[2] > 0 && xs[2] != ws[2]) ||
+      (ws[2] != 256 && ws[2] != 512))
+    return false;
+  const auto hs = tensor(inputs[h]).GetShape();
+  const auto cs = tensor(inputs[h + 1]).GetShape();
+  if (hs.size() != 3 || cs.size() != 3 || hs[0] != 2 || cs[0] != 2 ||
+      hs[2] != 256 || cs[2] != 256 ||
+      (hs[1] > 0 && cs[1] > 0 && hs[1] != cs[1]))
+    return false;
+  if (opencl_ep::attribute(node, "direction", std::string{}) != "bidirectional" ||
+      opencl_ep::attribute(node, "hidden_size", int64_t{0}) != 256 ||
+      opencl_ep::attribute(node, "layout", int64_t{0}) != 0 ||
+      opencl_ep::attribute(node, "input_forget", int64_t{0}) != 0)
+    return false;
+  for (const auto& a : node.GetAttributes())
+    if (a.GetName() == "clip" || a.GetName() == "activations") return false;
+  for (size_t j = 1; j < outputs.size(); ++j)
+    if (outputs[j] != nullptr && !outputs[j].GetConsumers().empty())
+      return false;
+  *input_size = static_cast<std::size_t>(ws[2]);
+  return true;
+}
+
 static bool dynamic_gridsample_node(const Ort::ConstNode& node) {
   if (node.GetOperatorType() != "GridSample" ||
       (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx"))
@@ -1171,6 +1227,10 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   // Runtime-specialized GridSample for dynamic batch.
   bool dynamic_gridsample{};
   std::vector<size_t> gridsample_slots;
+  // Runtime-specialized LSTM for dynamic batch.
+  bool dynamic_lstm{};
+  std::vector<size_t> lstm_slots;
+  size_t lstm_input_size{};
 
   OrtStatus* run_dynamic_gemm(Ort::KernelContext& context) {
     const auto x = context.GetInput(gemm_slots[0]);
@@ -1276,9 +1336,10 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
                       : (self->concat ? self->concat_input_shapes.size()
                         : (self->conv ? (self->conv_has_bias ? 3 : 2)
                                        : (unary ? 1 : 2))));
-      if (context.GetInputCount() != expected_inputs ||
-          context.GetOutputCount() !=
-              (self->split ? self->split_output_shapes.size() : 1)) {
+      if (!self->dynamic_lstm && !self->dynamic_gridsample &&
+          (context.GetInputCount() != expected_inputs ||
+           context.GetOutputCount() !=
+               (self->split ? self->split_output_shapes.size() : 1))) {
         std::ostringstream message;
         message << "OpenCL operator arity mismatch: op="
                 << static_cast<int>(self->op)
@@ -1571,6 +1632,34 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         g_elementwise_compute_counts[
             static_cast<size_t>(self->op)]
             .fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      if (self->dynamic_lstm) {
+        const auto x = context.GetInput(self->lstm_slots[0]);
+        const auto info = x.GetTensorTypeAndShapeInfo();
+        const auto shape = info.GetShape();
+        if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            shape.size() != 3 || shape[0] != 26 || shape[1] <= 0 ||
+            static_cast<std::size_t>(shape[2]) != self->lstm_input_size)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic LSTM input mismatch");
+        const std::string key = "lstm" + std::to_string(shape[1]);
+        opencl_ep::ResidentOp plan;
+        {
+          std::lock_guard<std::mutex> lock(self->dynamic_mutex);
+          auto found = self->dynamic_plans.find(key);
+          if (found == self->dynamic_plans.end()) {
+            plan = opencl_ep::make_lstm_op(
+                static_cast<std::size_t>(shape[1]), self->lstm_input_size);
+            if (plan.source.empty())
+              return status(self->api, ORT_INVALID_ARGUMENT,
+                            "OpenCL dynamic LSTM is unsupported");
+            plan.slots = self->lstm_slots;
+            found = self->dynamic_plans.emplace(key, std::move(plan)).first;
+          }
+          plan = found->second;
+        }
+        plan.run(self->device, context);
         return nullptr;
       }
       if (self->dynamic_gridsample) {
@@ -2617,7 +2706,13 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
            }()) ||
           (ep.device_.resident && dynamic_gemm_enabled() &&
            dynamic_gridsample_node(node) &&
-           opencl_ep::make_resident_op(node).global == 0);
+           opencl_ep::make_resident_op(node).global == 0) ||
+          (ep.device_.resident && dynamic_gemm_enabled() &&
+           [&] {
+             std::size_t size = 0;
+             return dynamic_lstm_node(node, &size) &&
+                    opencl_ep::make_resident_op(node).global == 0;
+           }());
       if (!supported && std::getenv("OPENCL_EP_TRACE"))
         std::fprintf(stderr, "Rejected %s %s\n", node.GetOperatorType().c_str(), node.GetName().c_str());
       if (supported) {
@@ -2784,6 +2879,33 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
                                   slot(node_inputs[1].GetName())};
         infos[i] = info.release();
         continue;
+      }
+      if (ep.device_.resident && nodes.size() == 1 &&
+          dynamic_gemm_enabled() && nodes[0].GetOperatorType() == "LSTM") {
+        std::size_t input_size = 0;
+        if (dynamic_lstm_node(nodes[0], &input_size) &&
+            opencl_ep::make_resident_op(nodes[0]).global == 0) {
+          const auto node_inputs = nodes[0].GetInputs();
+          const auto inputs = Ort::ConstNode(fused_nodes[i]).GetInputs();
+          const auto slot = [&](const std::string& name) -> size_t {
+            for (size_t j = 0; j < inputs.size(); ++j)
+              if (inputs[j].GetName() == name) return j;
+            throw std::runtime_error("Missing dynamic LSTM input: " + name);
+          };
+          auto info =
+              std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
+          info->dynamic_lstm = true;
+          info->lstm_input_size = input_size;
+          const size_t h = node_inputs.size() - 2;
+          info->lstm_slots = {
+              slot(node_inputs[0].GetName()), slot(node_inputs[1].GetName()),
+              slot(node_inputs[2].GetName()), slot(node_inputs[3].GetName()),
+              slot(node_inputs[h].GetName())};
+          if (node_inputs[h].GetName() != node_inputs[h + 1].GetName())
+            info->lstm_slots.push_back(slot(node_inputs[h + 1].GetName()));
+          infos[i] = info.release();
+          continue;
+        }
       }
       std::vector<int64_t> silu_shape;
       const Ort::ConstNode* conv_silu_conv = nullptr;

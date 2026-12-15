@@ -166,7 +166,10 @@ inline ResidentOp make_lstm_op(std::size_t batch, std::size_t input_size) {
         for(uint k=0;k<K;k+=4)a=fma(vload4(0,x+(step*)" + n + R"(+nb)*K+k),vload4(0,w+q*K+k),a);
         packed[i]=a;
       })";
-  plan.source = R"(
+  plan.source = "__kernel void apply(__global const float* x,__global const float* w,"
+      "__global const float* r,__global const float* b,__global const float* h0,"
+      "__global const float* c0,__global const float4* packed,__global float* y){"
+      "uint i=get_global_id(0);" + std::string(R"(
       uint j=i%256,nb=i/512,d=(i/256)%2;
       __local float h[256];
       float cell=c0[(d*)" + n + R"(+nb)*256+j];
@@ -185,7 +188,7 @@ inline ResidentOp make_lstm_op(std::size_t batch, std::size_t input_size) {
         barrier(CLK_LOCAL_MEM_FENCE);
         cell=cell*gate[2]+gate[0]*gate[3];
         h[j]=gate[1]*tanh(cell);y[((t*2+d)*)" + n + R"(+nb)*256+j]=h[j];
-      })";
+      })") + "}";
   return plan;
 }
 
@@ -321,17 +324,14 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     if (h==5 && in[4]!=nullptr && !in[4].GetName().empty()) return {};
     if (in[h]==nullptr || in[h+1]==nullptr || shape(in[h])!=Shape{2,1,256} ||
         shape(in[h+1])!=Shape{2,1,256}) return {};
-    args += "__global const float* w,__global const float* r,__global const float* b,"
-            "__global const float* h0,__global const float* c0,";
-    plan.slots={0,1,2,3,4,in[h].GetName()==in[h+1].GetName()?4u:5u};
     auto lstm = make_lstm_op(1, static_cast<std::size_t>(x[2]));
     if (lstm.source.empty()) return {};
-    args += "__global const float4* packed,";
+    plan.source = std::move(lstm.source);
     plan.prepare = std::move(lstm.prepare);
     plan.workspace_vectors = lstm.workspace_vectors;
     plan.global = lstm.global;
     plan.local = lstm.local;
-    body << lstm.source;
+    plan.slots={0,1,2,3,4,in[h].GetName()==in[h+1].GetName()?4u:5u};
   } else return {};
   if (plan.source.empty())
     plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
