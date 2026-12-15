@@ -1904,6 +1904,17 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           bias_data = bias.GetTensorData<float>();
         }
         auto output = context.GetOutput(0, self->compiled_shape);
+        if (std::getenv("OPENCL_EP_TRACE")) {
+          const auto* output_ptr = output.GetTensorMutableData<float>();
+          const auto* input_ptr = input.GetTensorData<float>();
+          if (output_ptr == input_ptr)
+            std::fprintf(stderr,
+                         "OpenCL EP: conv output aliases its data input\n");
+          if (weight_data != nullptr &&
+              output_ptr == const_cast<float*>(weight_data))
+            std::fprintf(stderr,
+                         "OpenCL EP: conv output aliases its weight\n");
+        }
         opencl_ep::execute_conv2d(
             self->device, input.GetTensorData<float>(),
             weight_data, bias_data,
