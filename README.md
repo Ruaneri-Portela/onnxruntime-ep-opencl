@@ -14,6 +14,7 @@ em FP32 e com quantização Q/DQ, na RTX 3050 Laptop e na Iris Xe.
 | Consultar a evolução | [Gráfico](docs/yolo-performance-history.svg) · [Experimentos](docs/iterations.md) |
 | Auditar os marcos M0–M7 e repetir o protocolo 20+100 | [Checklist do guia](docs/guide.md) |
 | Entender por que Winograd ainda não foi adotado | [Análise de Winograd](docs/winograd.md) |
+| Otimizar GPUs AMD legadas (TeraScale/VLIW5) | [Roadmap TeraScale](docs/amd-terascale-legacy.md) |
 
 ## Build no Windows
 
