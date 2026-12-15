@@ -149,13 +149,21 @@ OpenCL com 15 frames e 212 detecções - o mesmo total do CPU:
 | Provider | Frames | Detecções | Médio (ms) | p50 (ms) | p95 (ms) | QPS |
 |---|---:|---:|---:|---:|---:|---:|
 | CPU | 15 | 212 | 316,1 | 319,8 | 461,2 | 3,16 |
-| OpenCL residente | 15 | 212 | 1259,3 | 933,8 | 2335,3 | 0,79 |
+| OpenCL residente | 15 | 212 | 924,5 | 920,6 | 977,0 | 1,08 |
 
-O unificado ainda é mais lento que a CPU. O estado do tracker é arredondado
-para múltiplos de 64 (linhas inertes, mesma convenção do estado inicial) no
-CaptureAPI (`61704de`), o que reduz a recompilação de planos quando `T` muda
-e baixou o p95 de 3700 para 2335 ms. O custo restante vem das milhares de
-partições pequenas do grafo; fusão e redução de overhead são o próximo alvo.
+O unificado ainda é mais lento que a CPU. Duas otimizações já aplicadas:
+
+- Estado do tracker arredondado para múltiplos de 64 com linhas inertes
+  (CaptureAPI `61704de`), reduzindo recompilação de planos: p95 de 3700
+  para 2335 ms.
+- Fusão de cadeias elementwise ativada por padrão no residente OpenCL
+  (CaptureAPI `4f37477`, `OPENCL_EP_CHAIN=1`): médio de 1259 para 924 ms e
+  p95 de 2335 para 977 ms, com as mesmas 212 detecções.
+
+O perfil (`OPENCL_EP_PROFILE=1 OPENCL_EP_TRACE_KERNELS=1`) mostra ~12.700
+chamadas de kernel por frame com poucos milissegundos de GPU: o tempo é
+quase todo overhead de lançamento e do número de partições pequenas. Fusão
+mais agressiva e despacho em lote são o próximo alvo.
 
 ## Limitações conhecidas
 

@@ -149,14 +149,22 @@ OpenCL with 15 frames and 212 detections - the same total as the CPU:
 | Provider | Frames | Detections | Mean (ms) | p50 (ms) | p95 (ms) | QPS |
 |---|---:|---:|---:|---:|---:|---:|
 | CPU | 15 | 212 | 316.1 | 319.8 | 461.2 | 3.16 |
-| OpenCL resident | 15 | 212 | 1259.3 | 933.8 | 2335.3 | 0.79 |
+| OpenCL resident | 15 | 212 | 924.5 | 920.6 | 977.0 | 1.08 |
 
-The unified pipeline is still slower than the CPU. CaptureAPI rounds the
-tracker state up to multiples of 64 (inert rows, the same convention as
-the initial state, commit `61704de`), which reduces plan recompilation as
-`T` grows and lowered p95 from 3700 to 2335 ms. The remaining cost comes
-from the thousands of small partitions in the graph; fusion and overhead
-reduction are the next target.
+The unified pipeline is still slower than the CPU. Two optimizations
+already applied:
+
+- Tracker state rounded up to multiples of 64 with inert rows (CaptureAPI
+  `61704de`), reducing plan recompilation: p95 from 3700 to 2335 ms.
+- Elementwise chain fusion enabled by default in OpenCL resident mode
+  (CaptureAPI `4f37477`, `OPENCL_EP_CHAIN=1`): mean from 1259 to 924 ms
+  and p95 from 2335 to 977 ms, with the same 212 detections.
+
+The profile (`OPENCL_EP_PROFILE=1 OPENCL_EP_TRACE_KERNELS=1`) shows about
+12,700 kernel calls per frame with only a few milliseconds of GPU time:
+the cost is almost entirely launch overhead and the number of small
+partitions. More aggressive fusion and batched dispatch are the next
+target.
 
 ## Known limitations
 
