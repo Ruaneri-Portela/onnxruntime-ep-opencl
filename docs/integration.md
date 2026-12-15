@@ -95,7 +95,8 @@ O valor volta a 8 se a dimensão não for divisível pela profundidade escolhida
 `OPENCL_EP_ROWS=8` ou `16` fixa os canais por workgroup do GEMM. O padrão é
 16 na NVIDIA (128 canais) e 8 na Intel (64), quando a dimensão permite.
 `OPENCL_EP_TILE_POS=64` ou `128` fixa as posições por workgroup; 128 e 96 não
-superaram 64 e ficam experimentais.
+superaram 64 e ficam experimentais. `OPENCL_EP_PIPELINE=1` ativa duplo buffer
+em memória local no GEMM (neutro nas medições; padrão desligado).
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.

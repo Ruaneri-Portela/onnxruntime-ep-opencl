@@ -35,6 +35,7 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | Protocolo 20+100, K=8 | 74,05 / 171,30 | WebGPU 83,75 / 279,62; [comparação anterior](yolo-performance.md) |
 | 16 linhas de canais | 52,64 / 164,79 | Padrão NVIDIA; 8 linhas na Intel; bateria completa |
 | 128 posições × 256 lanes | ~126 / 191 | Pior que 64 posições; não adotado |
+| Duplo buffer em memória local | ~55,5 / ~188 | Neutro dentro do ruído; `OPENCL_EP_PIPELINE=0` por padrão |
 | K=16 com 16 linhas | 49,57 / — | ~8% melhor, mas o K=16 já falhou numa rodada longa |
 | Protocolo 20+100 final | 58,80 / 190,89 | WebGPU 88,59 / 305,39; [guia](guide.md) |
 

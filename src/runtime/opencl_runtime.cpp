@@ -2023,58 +2023,103 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       if (std::strcmp(depth_setting,"8")==0) requested=8;
     }
     const int depth = input_channels % requested == 0 ? requested : 8;
+    const auto* pipeline_setting = std::getenv("OPENCL_EP_PIPELINE");
+    const bool pipeline =
+        pipeline_setting && std::string(pipeline_setting) != "0";
+    const int cols = tile_pos / 4;
+    const std::string next_k = "k+" + std::to_string(depth);
     // Implicit im2col: tile_lanes lanes stage a tile_pos-position tile and
-    // 32 or 64 channels of weights per K tile, without a global im2col buffer.
+    // 32, 64 or 128 channels of weights per K tile, without a global im2col buffer.
     source << "__kernel void conv2d(__global const float* x,__global const float* w,"
               "__global const float* b,__global float* y,ulong total){"
-           << "const uint P=" << output_height * output_width << ",K=" << weight_count / output_channels
-           << ",W=" << input_width << ",H=" << input_height << ",S=" << stride_width
-           << ",OW=" << output_width << ";"
+           << "const uint P=" << output_height * output_width
+           << ",K=" << weight_count / output_channels
+           << ",W=" << input_width << ",H=" << input_height
+           << ",S=" << stride_width << ",OW=" << output_width << ";"
               "uint t=get_local_id(0),g=get_group_id(0),base=g%((P+"
-           << tile_pos - 1 << ")/" << tile_pos << ")*" << tile_pos << ","
-              "oc=g/((P+" << tile_pos - 1 << ")/" << tile_pos << ")*" << rows*8
-           << ",r=t/" << tile_pos / 4 << "*" << rows << ",col=t%" << tile_pos / 4 << ";"
-              "__local float X[" << depth << "][" << tile_pos << "];__local float A["
-           << rows*8 << "][" << depth << "];";
-    for (int c = 0; c < rows; ++c)
-      source << "float4 a" << c << "=0.f;";
+           << tile_pos - 1 << ")/" << tile_pos << ")*" << tile_pos
+           << ",oc=g/((P+" << tile_pos - 1 << ")/" << tile_pos << ")*"
+           << rows*8 << ",r=t/" << cols << "*" << rows << ",col=t%" << cols
+           << ",p=base+col*4,wr=t/" << depth << ",wk=t%" << depth << ";"
+              "__local float X0[" << depth << "][" << tile_pos
+           << "];__local float A0[" << rows*8 << "][" << depth << "];";
+    if (pipeline)
+      source << "__local float X1[" << depth << "][" << tile_pos
+             << "];__local float A1[" << rows*8 << "][" << depth << "];";
+    for (int c = 0; c < rows; ++c) source << "float4 a" << c << "=0.f;";
     if (blocked) {
       for (int c=0;c<rows;++c) source << "float4 sum" << c << "=0.f;";
     }
-    source << "for(uint k=0;k<K;k+=" << depth << "){uint p=base+col*4;"
-              "uint wr=t/" << depth << ",wk=t%" << depth << ";";
-    for (int offset = 0; offset < rows*8; offset += tile_lanes/depth)
-      source << "A[" << offset << "+wr][wk]=w[(oc+" << offset << "+wr)*K+k+wk];";
-    source << "\n#pragma unroll\nfor(uint xi=t/" << tile_pos / 4 << ";xi<"
-           << depth << ";xi+=8){uint j=k+xi;";
-    if (spatial_shape && !spatial) {
-      source << "for(uint d=0;d<4;++d){uint u=p+d;"
-                "uint iy=u/OW*S+j%9/3-1,ix=u%OW*S+j%3-1;"
-                "X[xi][col*4+d]=(iy<H&&ix<W&&u<P)?x[(j/9*H+iy)*W+ix]:0.f;}";
-    } else if (spatial) {
-      source << "uint iy=p/(W/S)*S+j%9/3-1,ix=p%(W/S)*S+j%3-1;"
-                "uint row=(j/9*H+iy)*W;"
-                "for(uint d=0;d<4;++d){uint u=ix+d*S;"
-                "X[xi][col*4+d]=(iy<H&&u<W&&p<P)?x[row+u]:0.0f;}";
-    } else {
-      if (output_height * output_width % 4 == 0)
-        source << "vstore4(p<P?vload4(0,x+j*P+p):(float4)(0.0f),0,X[xi]+col*4);";
-      else
-        source << "for(uint d=0;d<4;++d)X[xi][col*4+d]=p+d<P?x[j*P+p+d]:0.0f;";
-    }
-    source << "}barrier(CLK_LOCAL_MEM_FENCE);"
-              "\n#pragma unroll\nfor(uint i=0;i<" << depth << ";++i){"
-              "float4 v=vload4(0,X[i]+col*4);";
-    for (int c = 0; c < rows; ++c)
-      source << "a" << c << "=fma(v,(float4)(A[r+" << c << "][i]),a" << c << ");";
-    source << "}barrier(CLK_LOCAL_MEM_FENCE);";
-    if (blocked) {
-      source << "if((k+" << depth << ")%" << block_k << "==0||k+" << depth << "==K){";
+    const auto emit_weights = [&](const char* target, const std::string& k) {
+      for (int offset = 0; offset < rows*8; offset += tile_lanes/depth)
+        source << target << "[" << offset << "+wr][wk]=w[(oc+" << offset
+               << "+wr)*K+" << k << "+wk];";
+    };
+    const auto emit_input = [&](const char* target, const std::string& k) {
+      source << "\n#pragma unroll\nfor(uint xi=t/" << cols << ";xi<" << depth
+             << ";xi+=8){uint j=" << k << "+xi;";
+      if (spatial_shape && !spatial) {
+        source << "for(uint d=0;d<4;++d){uint u=p+d;"
+                  "uint iy=u/OW*S+j%9/3-1,ix=u%OW*S+j%3-1;"
+               << target << "[xi][col*4+d]=(iy<H&&ix<W&&u<P)?x[(j/9*H+iy)*W+ix]:0.f;}";
+      } else if (spatial) {
+        source << "uint iy=p/(W/S)*S+j%9/3-1,ix=p%(W/S)*S+j%3-1;"
+                  "uint row=(j/9*H+iy)*W;"
+                  "for(uint d=0;d<4;++d){uint u=ix+d*S;"
+               << target << "[xi][col*4+d]=(iy<H&&u<W&&p<P)?x[row+u]:0.0f;}";
+      } else {
+        if (output_height * output_width % 4 == 0)
+          source << "vstore4(p<P?vload4(0,x+j*P+p):(float4)(0.0f),0," << target
+                 << "[xi]+col*4);";
+        else
+          source << "for(uint d=0;d<4;++d)" << target
+                 << "[xi][col*4+d]=p+d<P?x[j*P+p+d]:0.0f;";
+      }
+      source << "}";
+    };
+    const auto emit_accumulate = [&](const char* x, const char* a) {
+      source << "\n#pragma unroll\nfor(uint i=0;i<" << depth << ";++i){"
+                "float4 v=vload4(0," << x << "[i]+col*4);";
+      for (int c=0;c<rows;++c)
+        source << "a" << c << "=fma(v,(float4)(" << a << "[r+" << c
+               << "][i]),a" << c << ");";
+      source << "}";
+    };
+    const auto emit_block_flush = [&] {
+      source << "if((" << next_k << ")%" << block_k << "==0||" << next_k
+             << "==K){";
       for (int c=0;c<rows;++c)
         source << "sum" << c << "+=a" << c << ";a" << c << "=0.f;";
       source << "}";
+    };
+    if (pipeline) {
+      emit_weights("A0", "0u");
+      emit_input("X0", "0u");
+      source << "for(uint k=0,ph=0;k<K;k+=" << depth << ",ph^=1){"
+                "barrier(CLK_LOCAL_MEM_FENCE);if(" << next_k << "<K){if(ph==0){";
+      emit_weights("A1", next_k);
+      emit_input("X1", next_k);
+      source << "}else{";
+      emit_weights("A0", next_k);
+      emit_input("X0", next_k);
+      source << "}}if(ph==0){";
+      emit_accumulate("X0", "A0");
+      source << "}else{";
+      emit_accumulate("X1", "A1");
+      source << "}";
+      if (blocked) emit_block_flush();
+      source << "}";
+    } else {
+      source << "for(uint k=0;k<K;k+=" << depth << "){";
+      emit_weights("A0", "k");
+      emit_input("X0", "k");
+      source << "barrier(CLK_LOCAL_MEM_FENCE);";
+      emit_accumulate("X0", "A0");
+      source << "barrier(CLK_LOCAL_MEM_FENCE);";
+      if (blocked) emit_block_flush();
+      source << "}";
     }
-    source << "}uint pos=base+col*4;";
+    source << "uint pos=base+col*4;";
     for (int c = 0; c < rows; ++c) {
       if (blocked) source << "a" << c << "=sum" << c << ";";
       source << "a" << c << "+=b[oc+r+" << c << "];";

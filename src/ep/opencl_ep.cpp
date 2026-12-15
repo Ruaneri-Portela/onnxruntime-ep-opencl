@@ -1595,6 +1595,12 @@ class OpenClFactory final : public OrtEpFactory {
     CreateSyncStreamForDevice = create_sync_stream_for_device;
   }
 
+  ~OpenClFactory() {
+    for (OrtHardwareDevice* device : owned_hardware_devices_) {
+      if (device != nullptr) ep_api_.ReleaseHardwareDevice(device);
+    }
+  }
+
   static const char* ORT_API_CALL get_name(const OrtEpFactory*) noexcept {
     return kEpName;
   }
@@ -1632,6 +1638,7 @@ class OpenClFactory final : public OrtEpFactory {
   std::vector<opencl_ep::DeviceInfo> devices_;
   const bool resident = resident_enabled();
   std::vector<const OrtHardwareDevice*> hardware_devices_;
+  std::vector<OrtHardwareDevice*> owned_hardware_devices_;
   std::vector<std::unique_ptr<Ort::MemoryInfo>> host_memory_infos_;
   std::vector<std::unique_ptr<Ort::MemoryInfo>> device_memory_infos_;
 };
@@ -1681,10 +1688,27 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
       }
       // Avoid associating an OpenCL device with the wrong ORT device when
       // multiple physical GPUs from the same vendor are present.
-      if (matching_vendor_devices != 1 || match == nullptr) {
+      if (matching_vendor_devices > 1) {
         continue;
       }
-      factory.hardware_devices_[i] = match;  // Borrowed from OrtEnv.
+      if (match == nullptr) {
+        // O build do ORT pode nao registrar nenhum hardware device de GPU
+        // (ex.: Android, onde so a CPU aparece). A API do EP permite criar um
+        // device virtual dentro de GetSupportedDevices para ancorar o EP.
+        OrtHardwareDevice* created = nullptr;
+        OrtStatus* create_status = factory.ep_api_.CreateHardwareDevice(
+            OrtHardwareDeviceType_GPU, opencl_device.vendor_id,
+            static_cast<uint32_t>(i), opencl_device.vendor_name.c_str(),
+            nullptr, &created);
+        if (create_status != nullptr) return create_status;
+        if (created == nullptr) {
+          return status(factory.api_, ORT_EP_FAIL,
+                        "Could not create OpenCL hardware device");
+        }
+        factory.owned_hardware_devices_.push_back(created);
+        match = created;
+      }
+      factory.hardware_devices_[i] = match;
 
       OrtKeyValuePairs* ep_metadata = nullptr;
       factory.api_.CreateKeyValuePairs(&ep_metadata);

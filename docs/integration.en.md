@@ -97,7 +97,8 @@ falls back to 8 if the dimension is not divisible by the chosen depth.
 `OPENCL_EP_ROWS=8` or `16` sets GEMM channels per workgroup. The default is
 16 on NVIDIA (128 channels) and 8 on Intel (64) when the dimension allows.
 `OPENCL_EP_TILE_POS=64` or `128` sets positions per workgroup; 128 and 96 did
-not beat 64 and remain experimental.
+not beat 64 and remain experimental. `OPENCL_EP_PIPELINE=1` enables
+double-buffered local memory in GEMM (neutral in measurements; off by default).
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.
