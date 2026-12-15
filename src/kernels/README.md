@@ -59,3 +59,7 @@ Each .c file is a standalone OpenCL C program with exactly one __kernel entry po
 ## Packed weights and recurrent projections
 
 See [optimization and validation guide](../../docs/kernel-optimization.md). Each architecture now includes pack_conv1x1_weights.c, conv1x1_packed.c, lstm_pack_recurrent.c, lstm_project_input.c and lstm_recurrent256.c. They are separate experimental FP32 microprograms, not enabled in production. All packed buffers are explicitly owned by the host and must be invalidated when their source weights change. Recurrent path requires a 256-lane workgroup, including a successful kernel-specific capability check; use an existing eligible implementation otherwise. Numerical accumulation order differs from the legacy path.
+
+## Layout, fusion and precision experiments
+
+All eight families now contain nchw_to_nhwc4.c, nhwc4_to_nchw.c, pack_conv3x3_nhwc4.c, conv3x3_nhwc4.c, resize_concat2.c and gemm_double_buffer.c. Seven families (excluding TeraScale2) also contain optional gemm_fp16_storage.c; require cl_khr_fp16 and keep FP32 fallback. See [contracts and tuning guide](../../docs/kernel-tuning.md). No runtime integration. Double buffering is cooperative, not guaranteed async copy. Measure conversion and packing cost separately and end-to-end.
