@@ -149,11 +149,14 @@ OpenCL with 15 frames and 212 detections - the same total as the CPU:
 | Provider | Frames | Detections | Mean (ms) | p50 (ms) | p95 (ms) | QPS |
 |---|---:|---:|---:|---:|---:|---:|
 | CPU | 15 | 212 | 316.1 | 319.8 | 461.2 | 3.16 |
-| OpenCL resident | 15 | 212 | 1429.1 | 921.8 | 3700.8 | 0.70 |
+| OpenCL resident | 15 | 212 | 1259.3 | 933.8 | 2335.3 | 0.79 |
 
-The unified pipeline is still slower than the CPU: the graph recompiles
-kernel plans when `T` changes size every frame. That is the next
-optimization target.
+The unified pipeline is still slower than the CPU. CaptureAPI rounds the
+tracker state up to multiples of 64 (inert rows, the same convention as
+the initial state, commit `61704de`), which reduces plan recompilation as
+`T` grows and lowered p95 from 3700 to 2335 ms. The remaining cost comes
+from the thousands of small partitions in the graph; fusion and overhead
+reduction are the next target.
 
 ## Known limitations
 

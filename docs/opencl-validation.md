@@ -149,10 +149,13 @@ OpenCL com 15 frames e 212 detecções - o mesmo total do CPU:
 | Provider | Frames | Detecções | Médio (ms) | p50 (ms) | p95 (ms) | QPS |
 |---|---:|---:|---:|---:|---:|---:|
 | CPU | 15 | 212 | 316,1 | 319,8 | 461,2 | 3,16 |
-| OpenCL residente | 15 | 212 | 1429,1 | 921,8 | 3700,8 | 0,70 |
+| OpenCL residente | 15 | 212 | 1259,3 | 933,8 | 2335,3 | 0,79 |
 
-O unificado ainda é mais lento que a CPU: o grafo recompila planos de kernel
-quando `T` muda de tamanho a cada frame. É o próximo alvo de otimização.
+O unificado ainda é mais lento que a CPU. O estado do tracker é arredondado
+para múltiplos de 64 (linhas inertes, mesma convenção do estado inicial) no
+CaptureAPI (`61704de`), o que reduz a recompilação de planos quando `T` muda
+e baixou o p95 de 3700 para 2335 ms. O custo restante vem das milhares de
+partições pequenas do grafo; fusão e redução de overhead são o próximo alvo.
 
 ## Limitações conhecidas
 
