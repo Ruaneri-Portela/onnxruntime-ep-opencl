@@ -43,6 +43,7 @@ between processes may include clock variation.
 | 32 positions × 64 lanes | 140.1 / 244.3 | More workgroups but worse: 96.0 / 201.2 with 64 positions |
 | Forced split-K (4) | 133.3 / 259.7 | Worse than no split: 91.5 / 204.9 |
 | Automatic split-K on the RTX 5090 | 15.6–18.6 | No split: 31.1; fixed S=4: 23.4–24.4 |
+| Automatic split-K on the 3050/Iris | 89.0 / 188.8 | Control 92.5 / 197.2; ~4–5%, within noise |
 | 32 channel rows | 88.1 / 1036.9 | Register spilling; 16 rows gave 64.5 / 224.1 |
 | Dynamic Gemm/MatMul (JIT) | 49.4 / 99.6 | OCR control 52.2 / 98.9; within noise |
 | Dynamic Conv (JIT) | 60.2 / 95.9 | OCR control 61.4 / 95.0; within noise |

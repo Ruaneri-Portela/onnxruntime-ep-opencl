@@ -111,8 +111,9 @@ GridSample with dynamic shapes. The kernel compiles on the first run of each
 real shape and is reused afterwards; this is what lets the OCR `If` subgraphs
 be served.
 `OPENCL_EP_SPLITK=1..4` forces (1 disables) split-K with a reduction buffer.
-The automatic default only enables it on GPUs with at least 128 compute units,
-and only when the layer launches few workgroups.
+`auto` applies the heuristic on any GPU; without the variable it only runs
+on GPUs with at least 128 compute units. The heuristic only splits layers
+that launch few workgroups.
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.

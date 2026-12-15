@@ -109,8 +109,9 @@ GridSample com formas dinâmicas. Ela compila o kernel na primeira execução de
 cada forma real e o reutiliza nas seguintes; é o que permite atender os
 subgrafos `If` do OCR.
 `OPENCL_EP_SPLITK=1..4` força (1 desliga) o split-K com buffer de redução. O
-padrão automático só o ativa em GPUs com pelo menos 128 unidades de
-computação, e apenas quando a camada gera poucos workgroups.
+valor `auto` aplica o heurístico em qualquer GPU; sem a variável, ele só roda
+em GPUs com pelo menos 128 unidades de computação. O heurístico só divide as
+camadas que geram poucos workgroups.
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.

@@ -2357,17 +2357,21 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     const int k_total = static_cast<int>(weight_count / output_channels);
     const auto* split_setting = std::getenv("OPENCL_EP_SPLITK");
     int requested_split = 1;
-    if (split_setting) {
+    const bool auto_mode =
+        !split_setting || std::string(split_setting) == "auto";
+    if (auto_mode) {
+      // "auto" applies the heuristic on any device; the default only on
+      // large GPUs, where split-K measured 33% faster.
+      if (split_setting != nullptr || device.compute_units >= 128) {
+        const std::size_t groups =
+            ((output_height * output_width + tile_pos - 1) / tile_pos) *
+            (output_channels / (rows * 8));
+        const std::size_t target =
+            static_cast<std::size_t>(device.compute_units) * 4;
+        requested_split = groups >= target ? 1 : groups * 2 >= target ? 2 : 4;
+      }
+    } else {
       requested_split = std::atoi(split_setting);
-    } else if (device.compute_units >= 128) {
-      // Split K only when the layer launches too few workgroups to fill the
-      // device; measured 33% faster on the 170-CU RTX 5090.
-      const std::size_t groups =
-          ((output_height * output_width + tile_pos - 1) / tile_pos) *
-          (output_channels / (rows * 8));
-      const std::size_t target =
-          static_cast<std::size_t>(device.compute_units) * 4;
-      requested_split = groups >= target ? 1 : groups * 2 >= target ? 2 : 4;
     }
     requested_split = std::max(1, std::min(4, requested_split));
     if (!blocked && requested_split > 1 && k_total % requested_split == 0 &&
