@@ -73,7 +73,7 @@ Mesmo modelo `best.onnx`, FP32, 20 execuções aquecidas ou uma rodada do runner
 |---|---|---:|---:|---:|
 | Windows (Asus-De-Nero) | RTX 3050 | 52,6–58,8 ms | ~295–313 ms | 84–89 ms |
 | Windows | Iris Xe | 165–190 ms | — | 280–305 ms |
-| mercotainer | RTX 5090 | 29,5–32,5 ms | 241–266 ms | 29,1 ms |
+| mercotainer | RTX 5090 | 15,6–18,6 ms | 241–266 ms | 29,1 ms |
 | mercotainer | AMD Radeon iGPU (rusticl) | 721,6 ms | 241–266 ms | 611,1 ms |
 | jetsonorinnano | Orin (PoCL CUDA) | 182,6 ms | 924,9 ms | — |
 | WSL Ubuntu | RTX 3050 (PoCL CUDA) | 119,9 ms | 421 ms | — |

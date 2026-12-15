@@ -106,9 +106,13 @@ groups=1, off by default and never applied to quantized graphs. See
 `OPENCL_EP_CHAIN=1` fuses chains of up to 4 consecutive elementwise nodes
 (Add/Sub/Mul/Div/Tanh/Sigmoid/Relu/Sqrt) of equal shape into one kernel.
 Off by default: slower on the RTX and slightly better on the Iris.
-`OPENCL_EP_DYNAMIC=0` disables JIT specialization of Gemm/MatMul with dynamic
-shapes. The kernel compiles on the first run of each real shape and is reused
-afterwards; this is what lets the OCR `If` subgraphs be served.
+`OPENCL_EP_DYNAMIC=0` disables JIT specialization of Gemm/MatMul/Conv/
+GridSample with dynamic shapes. The kernel compiles on the first run of each
+real shape and is reused afterwards; this is what lets the OCR `If` subgraphs
+be served.
+`OPENCL_EP_SPLITK=1..4` forces (1 disables) split-K with a reduction buffer.
+The automatic default only enables it on GPUs with at least 128 compute units,
+and only when the layer launches few workgroups.
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.

@@ -41,6 +41,8 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | K=4 | 69,47 / 207,57 | Mais barreiras que K=8; K=8 deu 59,71 / 196,37 |
 | K=16/32 na RTX 5090 | 26,4 / 27,2 | K=8 deu 31,9 ms; não adotado pelo defeito de driver do K=16 |
 | 32 posições × 64 lanes | 140,1 / 244,3 | Mais workgroups, mas pior: 96,0 / 201,2 com 64 posições |
+| Split-K forçado (4) | 133,3 / 259,7 | Pior que sem split: 91,5 / 204,9 |
+| Split-K automático na RTX 5090 | 15,6–18,6 | Sem split: 31,1; S=4 fixo: 23,4–24,4 |
 | 32 linhas de canal | 88,1 / 1036,9 | Spill de registradores; 16 linhas deu 64,5 / 224,1 |
 | Gemm/MatMul dinâmicos (JIT) | 49,4 / 99,6 | Controle 52,2 / 98,9 no OCR; dentro do ruído |
 | Conv dinâmico (JIT) | 60,2 / 95,9 | Controle 61,4 / 95,0 no OCR; dentro do ruído |
