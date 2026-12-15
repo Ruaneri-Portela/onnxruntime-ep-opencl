@@ -1364,14 +1364,23 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
                           self->maxpool || self->resize || self->softmax ||
                           self->transpose;
       const size_t expected_inputs =
+          self->dynamic_conv ? self->conv_slots.size() :
           self->constants ? self->constants->arity :
           self->split ? self->split_input_count
                       : ((self->resize || self->reshape || self->unsqueeze) ? 2
                       : (self->concat ? self->concat_input_shapes.size()
                         : (self->conv ? (self->conv_has_bias ? 3 : 2)
                                        : (unary ? 1 : 2))));
+      // Dynamic Conv uses slots resolved by tensor name, not the default
+      // binary elementwise arity (op defaults to Add in its compile path).
+      // Repeated logical operands can share a physical context input.
+      const bool input_arity_mismatch = self->dynamic_conv
+          ? (self->conv_slots.size() != (self->conv_has_bias ? 3u : 2u) ||
+             std::any_of(self->conv_slots.begin(), self->conv_slots.end(),
+                         [&](size_t slot) { return slot >= context.GetInputCount(); }))
+          : context.GetInputCount() != expected_inputs;
       if (!self->dynamic_lstm && !self->dynamic_gridsample &&
-          (context.GetInputCount() != expected_inputs ||
+          (input_arity_mismatch ||
            context.GetOutputCount() !=
                (self->split ? self->split_output_shapes.size() : 1))) {
         std::ostringstream message;
@@ -1380,7 +1389,9 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
                 << " inputs=" << context.GetInputCount()
                 << " expected_inputs=" << expected_inputs
                 << " outputs=" << context.GetOutputCount()
-                << " split=" << self->split << " concat=" << self->concat;
+                << " split=" << self->split << " concat=" << self->concat
+                << " dynamic_conv=" << self->dynamic_conv
+                << " conv=" << self->conv << " bias=" << self->conv_has_bias;
         return status(self->api, ORT_INVALID_ARGUMENT,
                       message.str().c_str());
       }
@@ -3053,6 +3064,7 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           auto info =
               std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
           info->dynamic_conv = true;
+          info->op = opencl_ep::ElementwiseOp::Conv;
           info->conv_weight_shape = dw;
           info->conv_strides = ds;
           info->conv_pads = dp;
@@ -3105,9 +3117,8 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           info->lstm_slots = {
               slot(node_inputs[0].GetName()), slot(node_inputs[1].GetName()),
               slot(node_inputs[2].GetName()), slot(node_inputs[3].GetName()),
-              slot(node_inputs[h].GetName())};
-          if (node_inputs[h].GetName() != node_inputs[h + 1].GetName())
-            info->lstm_slots.push_back(slot(node_inputs[h + 1].GetName()));
+              slot(node_inputs[h].GetName()),
+              slot(node_inputs[h + 1].GetName())};
           infos[i] = info.release();
           continue;
         }
