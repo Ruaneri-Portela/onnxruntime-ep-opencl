@@ -14,6 +14,7 @@ em FP32 e com quantização Q/DQ, na RTX 3050 Laptop e na Iris Xe.
 | Consultar a evolução | [Gráfico](docs/yolo-performance-history.svg) · [Experimentos](docs/iterations.md) |
 | Auditar os marcos M0–M7 e repetir o protocolo 20+100 | [Checklist do guia](docs/guide.md) |
 | Entender por que Winograd ainda não foi adotado | [Análise de Winograd](docs/winograd.md) |
+| Estudar os microprogramas GPU independentes | [Arquitetura dos kernels](docs/kernel-architecture.md) · [Fontes](src/kernels/README.md) |
 
 ## Build no Windows
 
@@ -60,5 +61,7 @@ latência. Os arquivos INT8 são menores, mas ainda usam convoluções FP32.
 - `src/ep/opencl_ep.cpp`: registro, seleção da GPU, particionamento e callbacks.
 - `src/ep/resident_ops.h`: operações adicionais de OCR e quantização.
 - `src/runtime/opencl_runtime.cpp`: kernels, filas, eventos e pool de buffers.
+- `src/kernels/`: biblioteca standalone de microprogramas OpenCL C por arquitetura (ainda não integrada ao runtime).
+- `AGENTS.md`: regras de contribuição e manutenção da arquitetura.
 - `include/opencl_ep/`: interfaces de alocação, transferência e execução.
 - `tests/`: runners ORT, micrografos e scripts PowerShell.
