@@ -90,20 +90,25 @@ No mesmo frame (`best.onnx`, entrada 640x640 letterbox):
 | Modo | Detecções | Crops | diff máximo vs CPU |
 |---|---:|---:|---:|
 | Não residente (staging) | 9 | 22 | - (detecções idênticas) |
-| Residente (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 630,7 em `output0` |
+| Residente (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 338,9 em `output0` (era 630,7) |
 
 Investigação do modo residente até aqui, com evidências:
 
-- Modelos com uma única saída batem com a CPU (diff ≤ 6e-5 nos sondadores).
-- Modelos com duas ou mais saídas divergem (`cat_34` + `cat_35` juntos
-  falham, cada um isolado acerta).
-- Descartado: otimizações do grafo (falha também com
-  `ORT_DISABLE_ALL`), aliasing entrada/saída (0 ocorrências), corrida
-  assíncrona (forçar `clFinish` não muda o resultado), mem pattern
-  ligado/desligado, e duplo uso de buffers do pool (345 alocações para 345
-  liberações).
-- A causa raiz segue aberta; o caminho residente não deve ser considerado
-  numericamente validado para grafos multi-saída até a correção.
+- Corrigido: `Softmax` normalizava o tensor inteiro a partir do eixo em vez
+  de cada fatia do eixo (commit `13123c3`); `MatMul/Gemm` 3D colapsava a
+  dimensão de batch (`85fbcee`).
+- Com saídas intermediárias adicionadas ao grafo (modo de diagnóstico
+  `OPENCL_EP_DUMP_EXTRA`), todos os tensores sondados batem com a CPU;
+  apenas `output0` e `mul` divergem por ~1e-3 (ruído numérico).
+- Descartado: otimizações do grafo (falha também com `ORT_DISABLE_ALL`),
+  aliasing entrada/saída (0 ocorrências), corrida assíncrona (forçar
+  `clFinish` não muda o resultado), mem pattern ligado/desligado, duplo uso
+  de buffers do pool (345 alocações para 345 liberações), Winograd, GEMM e
+  fast-path elementwise (knobs não alteram o resultado).
+- A saída é determinística (3 execuções idênticas), e mesmo com entrada
+  zerada diverge da CPU (344,9), então não é memória não inicializada.
+- A causa raiz do restante segue aberta; o caminho residente não deve ser
+  considerado numericamente validado para o grafo multi-ramo do YOLO.
 
 ## Limitações conhecidas
 

@@ -91,19 +91,25 @@ On the same frame (`best.onnx`, 640x640 letterboxed input):
 | Mode | Detections | Crops | Max diff vs CPU |
 |---|---:|---:|---:|
 | Non-resident (staged) | 9 | 22 | - (identical detections) |
-| Resident (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 630.7 on `output0` |
+| Resident (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 338.9 on `output0` (was 630.7) |
 
 Investigation of resident mode so far, with evidence:
 
-- Single-output models match the CPU (diff ≤ 6e-5 on probed tensors).
-- Models with two or more outputs diverge (`cat_34` + `cat_35` together
-  fail; each one alone is correct).
+- Fixed: `Softmax` normalized the whole tensor from the axis onward instead
+  of each axis slice (commit `13123c3`); 3D `MatMul/Gemm` collapsed the
+  batch dimension (`85fbcee`).
+- With intermediate outputs added to the graph (`OPENCL_EP_DUMP_EXTRA`
+  diagnostic mode), every probed tensor matches the CPU; only `output0`
+  and `mul` differ by ~1e-3 (numerical noise).
 - Ruled out: graph optimizations (fails with `ORT_DISABLE_ALL` too),
   input/output aliasing (0 occurrences), async race (forcing `clFinish`
-  does not change the result), memory pattern on/off, and double use of
-  pooled buffers (345 allocations for 345 releases).
-- The root cause is still open; resident mode must not be considered
-  numerically validated for multi-output graphs until it is fixed.
+  does not change the result), memory pattern on/off, double use of
+  pooled buffers (345 allocations for 345 releases), Winograd, GEMM and
+  the elementwise fast path (knobs do not change the result).
+- Output is deterministic (3 identical runs), and even a zero input
+  diverges from the CPU (344.9), so it is not uninitialized memory.
+- The remaining root cause is still open; resident mode must not be
+  considered numerically validated for the YOLO multi-branch graph.
 
 ## Known limitations
 
