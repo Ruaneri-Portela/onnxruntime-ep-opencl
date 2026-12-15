@@ -2410,8 +2410,10 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
         const std::size_t groups =
             ((output_height * output_width + tile_pos - 1) / tile_pos) *
             (output_channels / (rows * 8));
-        const std::size_t target =
-            static_cast<std::size_t>(device.compute_units) * 4;
+        const char* target_setting = std::getenv("OPENCL_EP_SPLITK_TARGET");
+        const std::size_t target = target_setting
+            ? static_cast<std::size_t>(std::atoi(target_setting))
+            : static_cast<std::size_t>(device.compute_units) * 4;
         requested_split = groups >= target ? 1 : groups * 2 >= target ? 2 : 4;
       }
     } else {

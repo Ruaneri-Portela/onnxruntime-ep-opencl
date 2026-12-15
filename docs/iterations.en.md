@@ -45,6 +45,7 @@ between processes may include clock variation.
 | Forced split-K (4) | 133.3 / 259.7 | Worse than no split: 91.5 / 204.9 |
 | Automatic split-K on the RTX 5090 | 15.6–18.6 | No split: 31.1; fixed S=4: 23.4–24.4 |
 | Automatic split-K on the 3050/Iris | 89.0 / 188.8 | Control 92.5 / 197.2; ~4–5%, within noise |
+| Auto split-K target (16/64/256) | 101.6 / 101.9 / 109.1 | Control 102.5 on the RTX; no tunable gain |
 | Sliding window for K≥4096 | 106.0 / 203.6 | Throttled state gave 31% / 37%; normal state, isolated, -1.5% / 0% |
 | Sliding window for few workgroups | -18.5% on the RTX | Worse than GEMM; opt-in, not adopted |
 | Paired 20+100 protocol, auto | 98.7 / 191.6 | Control 100.7 / 201.6; ~2% and ~5%, not promoted |
