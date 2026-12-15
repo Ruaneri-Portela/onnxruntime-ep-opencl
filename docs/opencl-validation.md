@@ -135,6 +135,27 @@ Bugs corrigidos durante a investigação:
 - `MatMul/Gemm` 3D colapsava a dimensão de batch (`85fbcee`).
 - `Split` estático com saídas descartadas e Split-13 aceito.
 
+## Pipeline unificado: estado do tracker
+
+O modelo unificado mantém o estado do tracker em tensores com dimensão `T`
+(linhas de tracks). Cada frame acrescenta tracks: partindo de estado zerado,
+um frame produz `next_state` com 72 linhas (8 detecções). O ONNX Runtime
+aceita esse crescimento no CPU EP (15 frames, 212 detecções, exit 0), mas no
+EP OpenCL a partição fusionada que consome `state_boxes` resolve `T` para um
+valor concreto (`64` por padrão, ou o valor de `MISA_UNIFIED_STATE_SIZE`) e
+rejeita o tensor maior:
+
+```
+Got invalid dimensions for input: state_boxes
+ index: 0 Got: 408 Expected: 1024
+```
+
+Ou seja, o benchmark unificado pelo OpenCL fica bloqueado pela validação de
+shape exato nas fronteiras das partições fusionadas, não por erro numérico
+do provider: uma execução Python de um frame com estado zerado produz os
+mesmos 8 detecções e 72 linhas de `next_state` no CPU e no OpenCL, com
+diferenças numéricas dentro do ruído FP.
+
 ## Limitações conhecidas
 
 - Alguns operadores dinâmicos ainda leem pequenos valores de volta para a
