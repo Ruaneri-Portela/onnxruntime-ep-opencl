@@ -3052,6 +3052,25 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
               std::fprintf(stderr, "  operand=%zu name=%s context_slot=%zu\n",
                            j, plan.input_names[j].c_str(), plan.input_map[j]);
           }
+          // Record output identities so duplicated debug graph outputs can
+          // be filled from the tensor that already holds their value.
+          const auto partition_outputs =
+              Ort::ConstGraph(graphs[i]).GetOutputs();
+          plan.output_shapes.resize(partition_outputs.size());
+          plan.output_source_indices.resize(partition_outputs.size());
+          for (size_t index = 0; index < partition_outputs.size(); ++index) {
+            plan.output_source_indices[index] = index;
+            for (size_t prior = 0; prior < index; ++prior)
+              if (partition_outputs[prior].GetName() ==
+                  partition_outputs[index].GetName()) {
+                plan.output_source_indices[index] = prior;
+                break;
+              }
+            const auto value_info = partition_outputs[index].TypeInfo();
+            if (value_info.GetONNXType() == ONNX_TYPE_TENSOR)
+              plan.output_shapes[index] = value_info
+                  .GetTensorTypeAndShapeInfo().GetShape();
+          }
           info->extra = std::move(plan);
           infos[i] = info.release();
           continue;

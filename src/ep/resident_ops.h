@@ -177,6 +177,10 @@ struct ResidentOp {
   std::vector<int64_t> slice_steps;
   int split_axis{};
   std::vector<int64_t> split_sizes;
+  // Debug-only: for each kernel-context output, the earlier output that holds
+  // the same tensor (duplicated graph outputs) and the compile-time shapes.
+  std::vector<size_t> output_source_indices;
+  std::vector<std::vector<int64_t>> output_shapes;
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
     // Extra outputs are graph outputs added for debugging; they alias the
@@ -1332,32 +1336,40 @@ struct ResidentOp {
         (void)ctx.GetOutput(0, input_shape);
         return;
       }
-      size_t outer = 1, inner = 1;
+      size_t outer = 1, trailing = 1;
       for (int dim = 0; dim < axis; ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
         if (size == 0 || outer > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Softmax outer size overflow");
         outer *= size;
       }
-      for (size_t dim = static_cast<size_t>(axis); dim < input_shape.size(); ++dim) {
+      for (size_t dim = static_cast<size_t>(axis) + 1;
+           dim < input_shape.size(); ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
-        if (size == 0 || inner > std::numeric_limits<size_t>::max() / size)
+        if (size == 0 ||
+            trailing > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Softmax inner size overflow");
-        inner *= size;
+        trailing *= size;
       }
-      if (outer > std::numeric_limits<size_t>::max() / inner)
+      const auto axis_size =
+          static_cast<size_t>(input_shape[static_cast<size_t>(axis)]);
+      if (outer > std::numeric_limits<size_t>::max() / trailing)
         throw std::runtime_error("Dynamic Softmax tensor size overflow");
       output_shape = input_shape;
-      dispatch_size = outer;
+      dispatch_size = outer * trailing;
       std::ostringstream kernel;
       kernel << "__kernel void apply(__global const float* x,"
                 "__global float* y){size_t g=get_global_id(0);"
-                "ulong inner=" << inner << "UL,base=g*inner;"
+                "ulong trailing=" << trailing << "UL,axis_size="
+             << axis_size << "UL,o=g/trailing,t=g%trailing,"
+                "base=o*axis_size*trailing+t;"
                 "float m=-3.402823466e+38f;"
-                "for(ulong j=0;j<inner;++j)m=fmax(m,x[base+j]);"
-                "float sum=0.f;for(ulong j=0;j<inner;++j)"
-                "sum+=exp(x[base+j]-m);"
-                "for(ulong j=0;j<inner;++j)y[base+j]=exp(x[base+j]-m)/sum;}";
+                "for(ulong j=0;j<axis_size;++j)"
+                "m=fmax(m,x[base+j*trailing]);"
+                "float sum=0.f;for(ulong j=0;j<axis_size;++j)"
+                "sum+=exp(x[base+j*trailing]-m);"
+                "for(ulong j=0;j<axis_size;++j)"
+                "y[base+j*trailing]=exp(x[base+j*trailing]-m)/sum;}";
       dispatch_source = kernel.str();
     } else if (dynamic_argmax) {
       const auto input = input_at(0);
@@ -1865,21 +1877,61 @@ struct ResidentOp {
         read_resident_buffer(device, output_buffer, output_data, bytes);
     }
     if (extra_outputs && ctx.GetOutputCount() > 1) {
-      const auto info = output.GetTensorTypeAndShapeInfo();
-      const auto bytes =
-          info.GetElementCount() * tensor_element_size(info.GetElementType());
-      std::vector<unsigned char> staging(bytes);
-      if (bytes)
-        read_resident_buffer(device, output_buffer, staging.data(), bytes);
+      const auto primary_info = output.GetTensorTypeAndShapeInfo();
+      const auto primary_bytes =
+          primary_info.GetElementCount() *
+          tensor_element_size(primary_info.GetElementType());
+      std::vector<unsigned char> staging(primary_bytes);
+      if (primary_bytes)
+        read_resident_buffer(device, output_buffer, staging.data(),
+                             primary_bytes);
       for (size_t index = 1; index < ctx.GetOutputCount(); ++index) {
-        auto extra = ctx.GetOutput(index, output_shape);
+        if (index >= output_shapes.size()) continue;
+        const auto source_index = index < output_source_indices.size()
+                                      ? output_source_indices[index]
+                                      : 0;
+        // No earlier duplicate: ORT expects the kernel to compute it directly.
+        if (source_index == index) continue;
+        auto extra = ctx.GetOutput(index, output_shapes[index]);
         void* extra_data = extra.GetTensorMutableRawData();
-        if (bytes == 0) continue;
+        const auto extra_info = extra.GetTensorTypeAndShapeInfo();
+        const auto extra_bytes =
+            extra_info.GetElementCount() *
+            tensor_element_size(extra_info.GetElementType());
+        if (extra_bytes == 0) continue;
+        const unsigned char* source_data = nullptr;
+        std::vector<unsigned char> source_staging;
+        if (source_index == 0) {
+          if (primary_bytes != extra_bytes)
+            throw std::runtime_error(
+                "Extra output size differs from primary output");
+          source_data = staging.data();
+        } else {
+          auto source_value =
+              ctx.GetOutput(source_index, output_shapes[source_index]);
+          void* source_raw = source_value.GetTensorMutableRawData();
+          const auto source_info =
+              source_value.GetTensorTypeAndShapeInfo();
+          const auto source_bytes =
+              source_info.GetElementCount() *
+              tensor_element_size(source_info.GetElementType());
+          if (source_bytes < extra_bytes)
+            throw std::runtime_error("Extra output larger than its source");
+          source_staging.resize(source_bytes);
+          cl_mem source_buffer = static_cast<cl_mem>(source_raw);
+          if (is_resident_buffer(device, source_buffer))
+            read_resident_buffer(device, source_buffer,
+                                 source_staging.data(), source_bytes);
+          else
+            std::memcpy(source_staging.data(), source_raw, source_bytes);
+          source_data = source_staging.data();
+        }
         cl_mem extra_buffer = static_cast<cl_mem>(extra_data);
         if (is_resident_buffer(device, extra_buffer)) {
-          write_resident_buffer(device, extra_buffer, staging.data(), bytes);
+          write_resident_buffer(device, extra_buffer, source_data,
+                                extra_bytes);
         } else {
-          std::memcpy(extra_data, staging.data(), bytes);
+          std::memcpy(extra_data, source_data, extra_bytes);
         }
       }
     }
