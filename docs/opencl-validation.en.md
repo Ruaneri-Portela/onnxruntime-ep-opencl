@@ -1,0 +1,96 @@
+# OpenCL validation on macOS (Apple Silicon)
+
+This document records the state of OpenCL provider execution for the unified
+YOLO+OCR model and the split-pipeline models, with reproducible evidence.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Machine | macOS, Apple Silicon (unified memory) |
+| Provider | `OpenCLExecutionProvider` (plugin EP) |
+| Build | Release arm64 in `build-macos/` |
+| Mode | `OPENCL_EP_RESIDENT=1` (resident buffers, no memory pattern) |
+
+## Building and testing
+
+```sh
+cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release
+cmake --build build-macos --parallel 8
+ctest --test-dir build-macos --output-on-failure
+```
+
+The portability tests cover: default path, pinned buffers, uncached
+buffers and profiling (`opencl_portability`, `opencl_portability_pinned`,
+`opencl_portability_uncached`, `opencl_portability_profile`).
+Result: **4/4 passed**.
+
+## Node assignment (`container_ocr_tracker.onnx`)
+
+Measured with `session.record_ep_graph_assignment_info=1`, fixed shapes
+(`H=1440`, `W=2560`, `T=64`) and `OPENCL_EP_RESIDENT=1`:
+
+```
+ASSIGNMENT {'OpenCLExecutionProvider': 3079}
+CPU_OPS 0 []
+```
+
+Every node - including both control-flow `If` nodes - is assigned to the
+`OpenCLExecutionProvider`. The `If` nodes use ORT's kernel registry
+(`CreateIfKernel`): ORT orchestrates the subgraphs while the EP runs the
+branches.
+
+## Resident operator coverage
+
+Static and dynamic kernels implemented in `src/ep/resident_ops.h`, each
+validated against the ONNX Runtime CPU reference with synthetic models run
+OpenCL-only:
+
+- Convolution, pooling (`MaxPool`, `GlobalAveragePool`), `Resize` (nearest
+  and linear half_pixel), `Softmax`, `ArgMax`.
+- `Gemm`/`MatMul`, bidirectional `LSTM` with dynamic batch.
+- `Gather`, `GatherND`, `ScatterND`, `Where`, `OneHot`, `Slice`, `Split`,
+  `Concat`, `Transpose`, `Squeeze`/`Unsqueeze`, `Shape`, `Size`,
+  `ConstantOfShape`, `Expand`, `Tile`, `Reshape`, `Pad`, `Clip`, `CumSum`,
+  `Range`, `NonZero`, `Mod`, `Sqrt`, `Max`/`Min`, reductions
+  (`ReduceMax`/`Min`/`Sum`/`Mean`), comparisons and logical operators,
+  `RoiAlign` (avg, half_pixel, sampling_ratio=1), `NonMaxSuppression`
+  (batch 1, center_point_box=1).
+
+Empty tensors (dimension 0, common when there are no detections) are
+handled by every dynamic kernel; `0` and `1` broadcast to `0`, as in
+ONNX/NumPy.
+
+## Measured results
+
+The local video `video2.mkv` starts with a corrupted HEVC region (missing
+POC 46-58 references). YOLO also detects no containers in this video:
+running `best.onnx` on CPU over the frame at 10 s gave a maximum score of
+0.00046. The benchmarks below therefore measure throughput with
+`detections=0` and do not exercise the crop/OCR paths.
+
+Run with `--seek-seconds 10`, `--no-preview --no-tui`,
+`OPENCL_EP_RESIDENT=1` and `MISA_OPENCL_EP_LIBRARY` pointing at
+`build-macos/libonnxruntime_providers_opencl.dylib`. Both finished with
+`exit=0`:
+
+| Pipeline | Frames | YOLO mean (ms) | p95 (ms) | e2e mean (ms) | e2e p95 (ms) | QPS (e2e) | Peak RSS (MB) | Detections |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unified | 16 | 246.67 | 256.81 | 252.10 | 262.23 | 3.97 | 1186.6 | 0 |
+| Split | 30 | 258.59 | 285.05 | 262.00 | 288.37 | 3.82 | 424.8 | 0 |
+
+The unified pipeline measured 16 frames because the benchmark reaches the
+end of the video starting from second 10. The split pipeline measured 30
+frames. `ocr_ms` is null in both cases because there were no crops (zero
+detections).
+
+## Known limitations
+
+- Some dynamic operators still read small values back to the CPU to size
+  their outputs (`NonZero` count, `ConstantOfShape` dimensions, `Range`
+  scalars, `Resize` sizes, `NonMaxSuppression` count). Assigning the node to
+  OpenCL does not remove that synchronization.
+- With no detections in the test video, the recognizers' crop/OCR paths were
+  not exercised by these benchmarks.
+- The numbers above come from one Apple Silicon machine; physical
+  portability to Intel, NVIDIA, AMD, Adreno and Mali is not yet validated.
