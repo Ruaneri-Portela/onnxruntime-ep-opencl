@@ -176,6 +176,14 @@ Ou seja, o gargalo é a sincronização em torno de tensores de metadados que
 o ORT precisa na CPU, não a aritmética. Reduzir essas idas e voltas (manter
 shapes no device, ou agrupar cópias) é o próximo alvo.
 
+Medições de apoio:
+
+- Só o YOLO (`best.onnx`, 3 execuções): `reads=33`, `download_host_ms=345`
+  contra `kernel_device_ms=10.6` - a espera de cada leitura bloqueante
+  domina mesmo com poucas leituras.
+- Buffers pinned de host (`OPENCL_EP_PINNED_HOST_BUFFERS=1`): 922 ms contra
+  924 ms no unificado - sem ganho.
+
 ## Limitações conhecidas
 
 - Alguns operadores dinâmicos ainda leem pequenos valores de volta para a

@@ -176,6 +176,14 @@ is synchronization around metadata tensors that ORT needs on the CPU, not
 arithmetic. Reducing those round trips (keeping shapes on device, or
 batching copies) is the next target.
 
+Supporting measurements:
+
+- YOLO alone (`best.onnx`, 3 runs): `reads=33`, `download_host_ms=345` vs
+  `kernel_device_ms=10.6` - the wait for each blocking read dominates even
+  with few reads.
+- Pinned host buffers (`OPENCL_EP_PINNED_HOST_BUFFERS=1`): 922 ms vs
+  924 ms on the unified pipeline - no gain.
+
 ## Known limitations
 
 - Some dynamic operators still read small values back to the CPU to size
