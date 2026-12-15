@@ -99,6 +99,12 @@ Com K=16 na RTX, a leitura falhou após 300 inferências aquecidas
 passou. [Saída incompleta](guide-k16-incomplete.txt) preservada; causa não
 isolada entre tile, driver e carga.
 
+### Winograd
+
+Análise em [winograd.md](winograd.md): a razão FMA/leitura local do F(2,3)
+simples fica abaixo do GEMM atual, e a transformada dos pesos adicionaria
+memória de dispositivo. Fica registrado como projeto separado.
+
 ### Arquivo anterior ao modo residente
 
 - [Primeiro plugin](archive/first-plugin.md)

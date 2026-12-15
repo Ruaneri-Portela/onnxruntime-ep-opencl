@@ -97,6 +97,12 @@ With K=16 on the RTX, the read failed after 300 warmed inferences
 passed. [Incomplete output](guide-k16-incomplete.txt) preserved; cause not
 isolated between tile, driver and load.
 
+### Winograd
+
+Analysis in [winograd.en.md](winograd.en.md): the FMA/local-read ratio of
+simple F(2,3) is below the current GEMM, and the weight transform would add
+device memory. Recorded as a separate project.
+
 ### Archive from before resident mode
 
 - [First plugin](archive/first-plugin.md)

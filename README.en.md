@@ -13,6 +13,7 @@ OCR in FP32 and with Q/DQ quantization, on the RTX 3050 Laptop and the Iris Xe.
 | Reproduce the tests and compare with WebGPU | [Performance and validation](docs/yolo-performance.en.md) |
 | Follow the evolution | [Chart](docs/yolo-performance-history.svg) · [Experiments](docs/iterations.en.md) |
 | Audit milestones M0–M7 and repeat the 20+100 protocol | [Guide checklist](docs/guide.en.md) |
+| Understand why Winograd is not adopted yet | [Winograd analysis](docs/winograd.en.md) |
 
 ## Windows build
 
