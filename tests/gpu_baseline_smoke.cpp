@@ -89,6 +89,8 @@ int main(int argc, char** argv) {
     }
 
     Ort::SessionOptions options;
+    if (const char* dump = std::getenv("MISA_SAVE_OPTIMIZED"))
+      options.SetOptimizedModelFilePath(std::filesystem::u8path(dump).c_str());
     const bool disable_graph_optimization =
         argc == 8 && std::string(argv[7]) == "disable-graph-optimization";
     if (cl) {

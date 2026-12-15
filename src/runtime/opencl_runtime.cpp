@@ -2396,7 +2396,12 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       if (std::strcmp(depth_setting,"4")==0) requested=4;
       if (std::strcmp(depth_setting,"4")==0) requested=4;
     }
-    const int depth = input_channels % requested == 0 ? requested : 8;
+    int depth = input_channels % requested == 0 ? requested : 8;
+    // The 512-channel 20x20 layer triggered a driver fault at depth 16
+    // (nvlddmkm 153); keep it at 8 until the cause is understood.
+    if (depth > 8 && input_channels >= 512 &&
+        output_height * output_width <= 400)
+      depth = 8;
     // Split-K across workgroups for layers that launch too few of them.
     const int k_total = static_cast<int>(weight_count / output_channels);
     const auto* split_setting = std::getenv("OPENCL_EP_SPLITK");
