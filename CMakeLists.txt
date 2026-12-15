@@ -5,6 +5,37 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(OPENCL_EP_RUNTIME_ONLY "Build standalone OpenCL runtime and tests without ORT SDK" OFF)
+include(CTest)
+
+find_package(OpenCL REQUIRED)
+
+add_library(opencl_ep_runtime STATIC src/runtime/opencl_runtime.cpp)
+set_target_properties(opencl_ep_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(opencl_ep_runtime PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(opencl_ep_runtime PUBLIC OpenCL::OpenCL)
+target_compile_definitions(opencl_ep_runtime PUBLIC CL_TARGET_OPENCL_VERSION=120)
+target_compile_options(opencl_ep_runtime PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>)
+
+add_executable(opencl_ep_probe src/probe_main.cpp)
+target_link_libraries(opencl_ep_probe PRIVATE opencl_ep_runtime)
+if(BUILD_TESTING)
+  add_executable(opencl_portability_smoke tests/opencl_portability_smoke.cpp)
+  target_link_libraries(opencl_portability_smoke PRIVATE opencl_ep_runtime)
+  add_test(NAME opencl_portability COMMAND opencl_portability_smoke)
+  add_test(NAME opencl_portability_pinned COMMAND opencl_portability_smoke)
+  set_tests_properties(opencl_portability_pinned PROPERTIES ENVIRONMENT "OPENCL_EP_PINNED_HOST_BUFFERS=1")
+  add_test(NAME opencl_portability_uncached COMMAND opencl_portability_smoke)
+  set_tests_properties(opencl_portability_uncached PROPERTIES ENVIRONMENT "OPENCL_EP_KERNEL_CACHE=0")
+  add_test(NAME opencl_portability_profile COMMAND opencl_portability_smoke)
+  set_tests_properties(opencl_portability_profile PROPERTIES ENVIRONMENT "OPENCL_EP_PROFILE=1;OPENCL_EP_ASYNC_UPLOADS=1")
+endif()
+if(OPENCL_EP_RUNTIME_ONLY)
+  return()
+endif()
+
 set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime 1.32.0 SDK root")
 if(NOT EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_ep_c_api.h")
   message(FATAL_ERROR
@@ -17,16 +48,6 @@ if(EXISTS "${ONNXRUNTIME_ROOT}/VERSION_NUMBER")
     message(FATAL_ERROR "Expected ORT SDK 1.32.0, found '${ORT_SDK_VERSION}'")
   endif()
 endif()
-
-find_package(OpenCL REQUIRED)
-
-add_library(opencl_ep_runtime STATIC src/runtime/opencl_runtime.cpp)
-set_target_properties(opencl_ep_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(opencl_ep_runtime PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(opencl_ep_runtime PUBLIC OpenCL::OpenCL)
-target_compile_options(opencl_ep_runtime PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>)
 
 add_library(onnxruntime_providers_opencl SHARED src/ep/opencl_ep.cpp)
 target_include_directories(onnxruntime_providers_opencl PRIVATE
@@ -44,10 +65,6 @@ set_target_properties(onnxruntime_providers_opencl PROPERTIES
   OUTPUT_NAME onnxruntime_providers_opencl
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN YES)
-add_executable(opencl_ep_probe src/probe_main.cpp)
-target_include_directories(opencl_ep_probe PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(opencl_ep_probe PRIVATE opencl_ep_runtime)
 install(TARGETS onnxruntime_providers_opencl opencl_ep_probe
   RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 
@@ -79,5 +96,5 @@ if(NOT WIN32)
   target_include_directories(gpu_baseline_smoke PRIVATE
     "${ONNXRUNTIME_ROOT}/include")
   target_link_libraries(gpu_baseline_smoke PRIVATE
-    "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" ${CMAKE_DL_LIBS})
+    ${CMAKE_DL_LIBS})
 endif()
