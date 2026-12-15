@@ -2313,9 +2313,11 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   const auto* rows_setting = std::getenv("OPENCL_EP_ROWS");
   // Wider channel tiles reduce weight reloads; Intel's 96 CUs lose
   // occupancy with the larger register footprint.
+  const bool rows32 = rows_setting && std::string(rows_setting) == "32" &&
+      output_channels % 256 == 0;
   const bool rows16 = output_channels % 128 == 0 &&
       (rows_setting ? std::string(rows_setting) == "16" : device.vendor_id == 0x10de);
-  const int rows = rows16 ? 16
+  const int rows = rows32 ? 32 : rows16 ? 16
       : (rows_setting && std::string(rows_setting) == "2") ? 2
       : (!wide_setting || *wide_setting != '0') && output_channels % 64 == 0 ? 8 : 4;
   const bool blocked = device.blocked_sums && weight_count / output_channels > 128;
