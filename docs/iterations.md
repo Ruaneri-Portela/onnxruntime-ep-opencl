@@ -42,7 +42,7 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | K=16/32 na RTX 5090 | 26,4 / 27,2 | K=8 deu 31,9 ms; não adotado pelo defeito de driver do K=16 |
 | K=16 + duplo buffer na 3050 | 83,4 e falha | ~11% mais rápido, mas falhou na repetição; K=8 deu 93,9 |
 | K=16, campanha de reprodução | ~115 inferências até falhar | `download failed: -5`, nvlddmkm 153, nó 194 = Conv 56 + SiLU [1,512,20,20] |
-| K=16 com exceção para 512 canais em P≤400 | 1.380 inferências sem falha | ~6–7% mais rápido que K=8 na A/B; ainda opt-in |
+| K=16 com exceção para 512 canais em P≤400 | 3.450 inferências sem falha | Protocolo 20+100: +6,4% na RTX e -2,2% na Iris; não promovido |
 | 32 posições × 64 lanes | 140,1 / 244,3 | Mais workgroups, mas pior: 96,0 / 201,2 com 64 posições |
 | Split-K forçado (4) | 133,3 / 259,7 | Pior que sem split: 91,5 / 204,9 |
 | Split-K automático na RTX 5090 | 15,6–18,6 | Sem split: 31,1; S=4 fixo: 23,4–24,4 |
