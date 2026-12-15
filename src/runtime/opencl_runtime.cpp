@@ -2331,16 +2331,15 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   const std::size_t spatial_min_k = spatial_min_k_setting
       ? static_cast<std::size_t>(std::atoi(spatial_min_k_setting))
       : 0u;
-  const bool prefer_spatial =
-      spatial_shape && !device.quantized && spatial_min_k != 0 &&
-      weight_count / output_channels >= spatial_min_k;
+  // Per-layer traces show the sliding-window kernel winning only on tiny
+  // layers, where the GEMM launches very few workgroups.
+  const auto* spatial_groups_setting =
+      std::getenv("OPENCL_EP_SPATIAL_MAX_GROUPS");
+  const std::size_t spatial_max_groups = spatial_groups_setting
+      ? static_cast<std::size_t>(std::atoi(spatial_groups_setting))
+      : 0u;
   const bool use_gemm = !gemm_setting || (*gemm_setting == '1' ||
       (pointwise_tiled && *gemm_setting == 'p') || (spatial && *gemm_setting == 's'));
-  const bool gemm = device.resident && use_gemm && !prefer_spatial &&
-      (spatial_shape || (pointwise_tiled && stride_height == 1 && !pad_top && !pad_left &&
-                   batches == 1 && input_width == output_width && input_height == output_height)) &&
-      input_channels % 8 == 0 && output_channels % 32 == 0 &&
-      input_count <= INT32_MAX && weight_count <= INT32_MAX && output_count <= INT32_MAX;
   const auto* wide_setting = std::getenv("OPENCL_EP_WIDE");
   const auto* rows_setting = std::getenv("OPENCL_EP_ROWS");
   // Wider channel tiles reduce weight reloads; Intel's 96 CUs lose
@@ -2370,6 +2369,19 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     else if (std::strcmp(tile_pos_setting, "32") == 0) tile_pos = 32;
   }
   const int tile_lanes = tile_pos * 2;
+  const std::size_t gemm_channel_groups = output_channels / (rows * 8);
+  const bool prefer_spatial =
+      spatial_shape && !device.quantized &&
+      ((spatial_min_k != 0 &&
+        weight_count / output_channels >= spatial_min_k) ||
+       (spatial_max_groups != 0 &&
+        ((output_height * output_width + tile_pos - 1) / tile_pos) *
+                gemm_channel_groups <= spatial_max_groups));
+  const bool gemm = device.resident && use_gemm && !prefer_spatial &&
+      (spatial_shape || (pointwise_tiled && stride_height == 1 && !pad_top && !pad_left &&
+                   batches == 1 && input_width == output_width && input_height == output_height)) &&
+      input_channels % 8 == 0 && output_channels % 32 == 0 &&
+      input_count <= INT32_MAX && weight_count <= INT32_MAX && output_count <= INT32_MAX;
   int split_factor = 1;
   std::string reduce_source;
   std::ostringstream source;
@@ -2847,10 +2859,10 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       for (char& c : signature)
         if (c == '\n' || c == '\r') c = ' ';
       std::fprintf(stderr,
-                   "CONV global=%zu local=%zu priv=%llu ms=%.3f %s\n", global,
+                   "CONV global=%zu local=%zu priv=%llu ms=%.3f oc=%zu %s\n", global,
                    local, static_cast<unsigned long long>(private_bytes),
                    static_cast<double>(event_duration_ns(kernel_event)) / 1e6,
-                   signature.c_str());
+                   output_channels, signature.c_str());
     }
   }
   if (!trace && device.resident && runtime.profiling_enabled &&
