@@ -92,11 +92,16 @@ both):
 | Provider | YOLO mean (ms) | OCR mean (ms) | e2e mean (ms) | QPS | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|
 | CPU | 212.19 | 108.61 | 333.26 | 3.00 | 903.6 |
-| OpenCL (staged, correct) | 460.80 | 1875.30 | 2499.45 | 0.40 | 616.8 |
+| **OpenCL resident** | **123.97** | 124.23 | **262.07** | **3.82** | 455.6 |
+| OpenCL (staged) | 460.80 | 1875.30 | 2499.45 | 0.40 | 616.8 |
 
-The currently correct OpenCL path (staging) is still **slower than the
-CPU** on this Mac. Resident mode, the fast one, still has the numerical
-divergence described above on the YOLO graph.
+With identical detections, the resident path is ~1.7x faster than the
+CPU for YOLO and ~1.3x end to end; resident OCR is close to the CPU.
+
+Unified on the same segment: the CPU measured 15 frames (405.0 ms/frame,
+212 detections), while OpenCL resident measured only 1 frame at
+5304.4 ms - still far slower than the CPU on the unified graph, with only
+2 detections on that frame. It needs more optimization.
 
 ### Split pipeline assignment
 
@@ -116,25 +121,19 @@ On the same frame (`best.onnx`, 640x640 letterboxed input):
 | Mode | Detections | Crops | Max diff vs CPU |
 |---|---:|---:|---:|
 | Non-resident (staged) | 9 | 22 | - (identical detections) |
-| Resident (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 338.9 on `output0` (was 630.7) |
+| Resident (`OPENCL_EP_RESIDENT=1`) | 9 | 22 | 1.1e-3 on `output0` (~1e-6 relative) |
 
-Investigation of resident mode so far, with evidence:
+Resident mode now matches the CPU (top score 0.9201080 vs 0.9201083).
+Root cause: the dynamic `Split` mapped logical outputs by index when ORT
+drops an output without consumers, feeding downstream nodes with the
+wrong tensor (commit `13b0ea4`).
 
-- Fixed: `Softmax` normalized the whole tensor from the axis onward instead
-  of each axis slice (commit `13123c3`); 3D `MatMul/Gemm` collapsed the
-  batch dimension (`85fbcee`).
-- With intermediate outputs added to the graph (`OPENCL_EP_DUMP_EXTRA`
-  diagnostic mode), every probed tensor matches the CPU; only `output0`
-  and `mul` differ by ~1e-3 (numerical noise).
-- Ruled out: graph optimizations (fails with `ORT_DISABLE_ALL` too),
-  input/output aliasing (0 occurrences), async race (forcing `clFinish`
-  does not change the result), memory pattern on/off, double use of
-  pooled buffers (345 allocations for 345 releases), Winograd, GEMM and
-  the elementwise fast path (knobs do not change the result).
-- Output is deterministic (3 identical runs), and even a zero input
-  diverges from the CPU (344.9), so it is not uninitialized memory.
-- The remaining root cause is still open; resident mode must not be
-  considered numerically validated for the YOLO multi-branch graph.
+Bugs fixed during the investigation:
+
+- Dynamic `Split` with unconsumed outputs (the main cause).
+- `Softmax` normalized the whole tensor from the axis onward (`13123c3`).
+- 3D `MatMul/Gemm` collapsed the batch dimension (`85fbcee`).
+- Static `Split` with dropped outputs, and Split-13 accepted.
 
 ## Known limitations
 

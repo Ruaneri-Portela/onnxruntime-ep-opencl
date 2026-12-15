@@ -92,11 +92,16 @@ crops em ambos):
 | Provider | YOLO médio (ms) | OCR médio (ms) | e2e médio (ms) | QPS | RSS pico (MB) |
 |---|---:|---:|---:|---:|---:|
 | CPU | 212,19 | 108,61 | 333,26 | 3,00 | 903,6 |
-| OpenCL (staging, correto) | 460,80 | 1875,30 | 2499,45 | 0,40 | 616,8 |
+| **OpenCL residente** | **123,97** | 124,23 | **262,07** | **3,82** | 455,6 |
+| OpenCL (staging) | 460,80 | 1875,30 | 2499,45 | 0,40 | 616,8 |
 
-Ou seja: o caminho OpenCL atualmente correto (staging) ainda é **mais
-lento que a CPU** neste Mac. O modo residente, que é o rápido, segue com a
-divergência numérica descrita acima no grafo do YOLO.
+Com detecções idênticas, o caminho residente é ~1,7x mais rápido que a
+CPU no YOLO e ~1,3x no e2e; o OCR residente fica próximo da CPU.
+
+Unificado no mesmo trecho: a CPU mediu 15 frames (405,0 ms/frame,
+212 detecções), enquanto o residente OpenCL mediu apenas 1 frame a
+5304,4 ms - ainda muito mais lento que a CPU no grafo unificado, com
+apenas 2 detecções nesse frame. Precisa de mais otimização.
 
 ### Atribuição do pipeline dividido
 
@@ -116,25 +121,19 @@ No mesmo frame (`best.onnx`, entrada 640x640 letterbox):
 | Modo | Detecções | Crops | diff máximo vs CPU |
 |---|---:|---:|---:|
 | Não residente (staging) | 9 | 22 | - (detecções idênticas) |
-| Residente (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 338,9 em `output0` (era 630,7) |
+| Residente (`OPENCL_EP_RESIDENT=1`) | 9 | 22 | 1,1e-3 em `output0` (relativo ~1e-6) |
 
-Investigação do modo residente até aqui, com evidências:
+O modo residente agora bate com a CPU (top score 0,9201080 contra
+0,9201083). Causa raiz encontrada: o `Split` dinâmico mapeava as saídas
+lógicas pelo índice quando o ORT remove uma saída sem consumidores,
+alimentando os nós seguintes com o tensor errado (commit `13b0ea4`).
 
-- Corrigido: `Softmax` normalizava o tensor inteiro a partir do eixo em vez
-  de cada fatia do eixo (commit `13123c3`); `MatMul/Gemm` 3D colapsava a
-  dimensão de batch (`85fbcee`).
-- Com saídas intermediárias adicionadas ao grafo (modo de diagnóstico
-  `OPENCL_EP_DUMP_EXTRA`), todos os tensores sondados batem com a CPU;
-  apenas `output0` e `mul` divergem por ~1e-3 (ruído numérico).
-- Descartado: otimizações do grafo (falha também com `ORT_DISABLE_ALL`),
-  aliasing entrada/saída (0 ocorrências), corrida assíncrona (forçar
-  `clFinish` não muda o resultado), mem pattern ligado/desligado, duplo uso
-  de buffers do pool (345 alocações para 345 liberações), Winograd, GEMM e
-  fast-path elementwise (knobs não alteram o resultado).
-- A saída é determinística (3 execuções idênticas), e mesmo com entrada
-  zerada diverge da CPU (344,9), então não é memória não inicializada.
-- A causa raiz do restante segue aberta; o caminho residente não deve ser
-  considerado numericamente validado para o grafo multi-ramo do YOLO.
+Bugs corrigidos durante a investigação:
+
+- `Split` dinâmico com saídas não consumidas (causa principal).
+- `Softmax` normalizava o tensor inteiro a partir do eixo (`13123c3`).
+- `MatMul/Gemm` 3D colapsava a dimensão de batch (`85fbcee`).
+- `Split` estático com saídas descartadas e Split-13 aceito.
 
 ## Limitações conhecidas
 
