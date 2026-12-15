@@ -50,6 +50,8 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | Conv dinâmico (JIT) | 60,2 / 95,9 | Controle 61,4 / 95,0 no OCR; dentro do ruído |
 | Cadeias elementwise | 43,85 / 84,87 | Controle 37,21 / 87,82; opt-in |
 
+| Instrumentação de host | 63,0 ms de program_for | Inclui a compilação única da 1ª inferência; em regime é pequeno |
+
 A RTX 3050 operou a 1740 MHz (máximo 2100) e 16–22 W sob carga, com
 59–64 °C. A variação entre processos chegou a dezenas de por cento em OCR e
 YOLO, então comparações A/B na mesma rodada são mais confiáveis que números

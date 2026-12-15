@@ -50,6 +50,8 @@ between processes may include clock variation.
 | Dynamic Conv (JIT) | 60.2 / 95.9 | OCR control 61.4 / 95.0; within noise |
 | Elementwise chains | 43.85 / 84.87 | Control 37.21 / 87.82; opt-in |
 
+| Host instrumentation | 63.0 ms in program_for | Includes one-time compilation of the first inference; small in steady state |
+
 The RTX 3050 ran at 1740 MHz (max 2100) and 16–22 W under load, at
 59–64 °C. Process-to-process variation reached tens of percent in OCR and
 YOLO, so same-run A/B comparisons are more reliable than absolute numbers

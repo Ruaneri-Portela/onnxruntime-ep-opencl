@@ -182,6 +182,15 @@ struct CachedDeviceRuntime {
 
   cl_kernel kernel_for(cl_program program, const std::string& source,
                        const char* name, cl_int* status) {
+    const auto start = std::chrono::steady_clock::now();
+    cl_kernel kernel = create_kernel(program, source, name, status);
+    profile.kernel_create_host_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    return kernel;
+  }
+  cl_kernel create_kernel(cl_program program, const std::string& source,
+                          const char* name, cl_int* status) {
     if (!kernel_cache_enabled) return clCreateKernel(program, name, status);
     std::string key = name;
     key.push_back('\0');
@@ -478,14 +487,16 @@ struct RuntimeCache {
           stderr,
           "OpenCL profile vendor=0x%x writes=%llu kernels=%llu reads=%llu "
           "kernel_device_ms=%.3f submit_host_ms=%.3f upload_host_ms=%.3f "
-          "download_host_ms=%.3f conv_calls=%llu conv_device_ms=%.3f\n",
+          "download_host_ms=%.3f conv_calls=%llu conv_device_ms=%.3f "
+          "program_host_ms=%.3f kernel_create_host_ms=%.3f\n",
           device.vendor_id, static_cast<unsigned long long>(p.write_calls),
           static_cast<unsigned long long>(p.kernel_calls),
           static_cast<unsigned long long>(p.read_calls),
           p.kernel_device_ns / 1e6, p.kernel_submit_host_ns / 1e6,
           p.upload_host_ns / 1e6, p.download_host_ns / 1e6,
           static_cast<unsigned long long>(device.conv_profile.calls),
-          device.conv_profile.kernel_device_ns / 1e6);
+          device.conv_profile.kernel_device_ns / 1e6,
+          p.program_host_ns / 1e6, p.kernel_create_host_ns / 1e6);
     }
   }
 
@@ -529,6 +540,16 @@ struct RuntimeCache {
   cl_program program_for(CachedDeviceRuntime& runtime,
                          const DeviceInfo& device,
                          const std::string& source) {
+    const auto start = std::chrono::steady_clock::now();
+    cl_program program = build_program(runtime, device, source);
+    runtime.profile.program_host_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    return program;
+  }
+  cl_program build_program(CachedDeviceRuntime& runtime,
+                           const DeviceInfo& device,
+                           const std::string& source) {
     const auto found = runtime.programs.find(source);
     if (found != runtime.programs.end()) return found->second;
     const char* trace = std::getenv("OPENCL_EP_TRACE_KERNELS");
