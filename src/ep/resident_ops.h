@@ -39,6 +39,8 @@ struct ResidentOp {
   std::vector<size_t> slots;
   std::vector<int64_t> shape;
   size_t global{}, local{};
+  // Packed LSTM workspace in float4 vectors; zero uses the batch-1 default.
+  size_t workspace_vectors{};
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
     if (ctx.GetOutputCount() != 1) throw std::runtime_error("Expected one live output");
@@ -69,7 +71,7 @@ struct ResidentOp {
     }
     std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> workspace(nullptr,release_resident_buffer);
     if (!prepare.empty()) {
-      constexpr size_t vectors=2048*(26+64);
+      const size_t vectors = workspace_vectors ? workspace_vectors : 2048*(26+64);
       workspace.reset(allocate_resident_buffer(device,vectors*sizeof(cl_float4)));
       dispatch_resident(device,prepare,{args[0],args[1],args[2],workspace.get()},vectors,0);
       args.push_back(workspace.get());
@@ -136,6 +138,54 @@ inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
   }
   plan.source = "__kernel void apply(" + args + "__global float* y){" +
                 "uint i=get_global_id(0);" + body.str() + "}";
+  return plan;
+}
+
+// LSTM kernel (26 steps, hidden 256, bidirectional IOFC) for any batch.
+// `source` holds the main body and `prepare` projects inputs and packs the
+// recurrent weights; slots are assigned by the caller.
+inline ResidentOp make_lstm_op(std::size_t batch, std::size_t input_size) {
+  ResidentOp plan;
+  if (batch == 0 || (input_size != 512 && input_size != 256) ||
+      batch > static_cast<std::size_t>(INT32_MAX) / 2048)
+    return plan;
+  const std::string n = std::to_string(batch);
+  const std::string n26 = std::to_string(batch * 26);
+  plan.shape = {26, 2, static_cast<int64_t>(batch), 256};
+  plan.global = batch * 512;
+  plan.local = 256;
+  plan.workspace_vectors = (batch * 26 + 64) * 2048;
+  plan.prepare = R"(
+      __kernel void apply(__global const float* x,__global const float* w,
+                          __global const float* r,__global float4* packed){
+        uint i=get_global_id(0),q=i%2048,t=i/2048;
+        if(t>=)" + n26 + R"(){packed[i]=vload4(t-)" + n26 + R"(,r+q*256);return;}
+        uint nb=t/26,step=t%26;
+        const uint K=)" + std::to_string(input_size) + R"(;
+        float4 a=0.f;
+        for(uint k=0;k<K;k+=4)a=fma(vload4(0,x+(step*)" + n + R"(+nb)*K+k),vload4(0,w+q*K+k),a);
+        packed[i]=a;
+      })";
+  plan.source = R"(
+      uint j=i%256,nb=i/512,d=(i/256)%2;
+      __local float h[256];
+      float cell=c0[(d*)" + n + R"(+nb)*256+j];
+      h[j]=h0[(d*)" + n + R"(+nb)*256+j];
+      for(uint step=0;step<26;++step){
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint t=d?25-step:step;
+        float gate[4];
+        for(uint g=0;g<4;++g){
+          uint q=d*1024+g*256+j;
+          float4 a=packed[(nb*26+t)*2048+q],z=0.f;
+          for(uint k=0;k<64;++k)z=fma(vload4(k,h),packed[()" + n26 + R"(+k)*2048+q],z);
+          float v=dot(a+z,(float4)(1.f))+b[d*1024+q]+b[d*1024+q+1024];
+          gate[g]=g==3?tanh(v):1.f/(1.f+exp(-v));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        cell=cell*gate[2]+gate[0]*gate[3];
+        h[j]=gate[1]*tanh(cell);y[((t*2+d)*)" + n + R"(+nb)*256+j]=h[j];
+      })";
   return plan;
 }
 
@@ -274,41 +324,14 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     args += "__global const float* w,__global const float* r,__global const float* b,"
             "__global const float* h0,__global const float* c0,";
     plan.slots={0,1,2,3,4,in[h].GetName()==in[h+1].GetName()?4u:5u};
-    plan.global=512;
-    plan.local=256;
-    // Compute all input projections in parallel, and pack recurrent weights
-    // so adjacent hidden units read adjacent float4s during the serial steps.
+    auto lstm = make_lstm_op(1, static_cast<std::size_t>(x[2]));
+    if (lstm.source.empty()) return {};
     args += "__global const float4* packed,";
-    plan.prepare=R"(
-      __kernel void apply(__global const float* x,__global const float* w,
-                          __global const float* r,__global float4* packed){
-        uint i=get_global_id(0),q=i%2048,t=i/2048;
-        if(t>=26){packed[i]=vload4(t-26,r+q*256);return;}
-        const uint K=)"+std::to_string(x[2])+R"(;
-        float4 a=0.f;
-        for(uint k=0;k<K;k+=4)a=fma(vload4(0,x+t*K+k),vload4(0,w+q*K+k),a);
-        packed[i]=a;
-      })";
-    body << R"(
-      uint d=i/256,j=i%256;
-      __local float h[256];
-      float cell=c0[i];h[j]=h0[i];
-      for(uint step=0;step<26;++step){
-        barrier(CLK_LOCAL_MEM_FENCE);
-        uint t=d?25-step:step;
-        float gate[4];
-        for(uint g=0;g<4;++g){
-          uint q=d*1024+g*256+j;
-          float4 a=packed[t*2048+q],z=0.f;
-          for(uint k=0;k<64;++k)z=fma(vload4(k,h),packed[(k+26)*2048+q],z);
-          float v=dot(a+z,(float4)(1.f))+b[d*1024+q]+b[d*1024+q+1024];
-          gate[g]=g==3?tanh(v):1.f/(1.f+exp(-v));
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        cell=cell*gate[2]+gate[0]*gate[3];
-        h[j]=gate[1]*tanh(cell);y[t*512+i]=h[j];
-      }
-    )";
+    plan.prepare = std::move(lstm.prepare);
+    plan.workspace_vectors = lstm.workspace_vectors;
+    plan.global = lstm.global;
+    plan.local = lstm.local;
+    body << lstm.source;
   } else return {};
   if (plan.source.empty())
     plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
