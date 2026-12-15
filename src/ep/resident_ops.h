@@ -34,6 +34,36 @@ inline size_t tensor_element_size(ONNXTensorElementDataType type) {
   }
 }
 
+// Debug-only: persist a tensor to OPENCL_EP_DUMP_DIR and log its manifest
+// entry so values can be compared against a CPU reference with a tolerance.
+inline void dump_debug_tensor(const DeviceInfo& device, const void* data,
+                              const std::string& name, size_t tensor_bytes,
+                              int element_type,
+                              const std::vector<int64_t>& shape) {
+  const char* dir = std::getenv("OPENCL_EP_DUMP_DIR");
+  if (dir == nullptr || data == nullptr || tensor_bytes == 0) return;
+  std::vector<unsigned char> bytes(tensor_bytes);
+  cl_mem buffer = static_cast<cl_mem>(const_cast<void*>(data));
+  if (is_resident_buffer(device, buffer)) {
+    size_t capacity = 0;
+    if (clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(capacity), &capacity,
+                          nullptr) != CL_SUCCESS ||
+        capacity < tensor_bytes)
+      return;
+    read_resident_buffer(device, buffer, bytes.data(), tensor_bytes);
+  } else {
+    std::memcpy(bytes.data(), data, tensor_bytes);
+  }
+  std::ofstream file(std::string(dir) + "/" + name + ".bin",
+                    std::ios::binary | std::ios::trunc);
+  file.write(reinterpret_cast<const char*>(bytes.data()),
+             static_cast<std::streamsize>(tensor_bytes));
+  file.close();
+  std::fprintf(stderr, "DUMP %s %d", name.c_str(), element_type);
+  for (const auto dim : shape) std::fprintf(stderr, " %lld", (long long)dim);
+  std::fprintf(stderr, " %zu\n", tensor_bytes);
+}
+
 // ONNX multidirectional broadcasting: 1 expands to the other dimension,
 // including zero. A zero dimension is never expanded to a positive size.
 inline int64_t broadcast_dimension(int64_t a, int64_t b, const char* error) {
@@ -183,6 +213,7 @@ struct ResidentOp {
   std::vector<size_t> output_source_indices;
   std::vector<std::vector<int64_t>> output_shapes;
   std::vector<std::string> output_names;
+  std::vector<std::string> logical_output_names;
   std::string debug_name;
 
   // Debug-only: write each produced output to OPENCL_EP_DUMP_DIR so resident
@@ -190,25 +221,10 @@ struct ResidentOp {
   void dump_tensor(const DeviceInfo& device, cl_mem buffer, size_t index,
                    size_t tensor_bytes, int element_type,
                    const std::vector<int64_t>& shape) const {
-    const char* dir = std::getenv("OPENCL_EP_DUMP_DIR");
-    if (dir == nullptr || buffer == nullptr || tensor_bytes == 0) return;
-    size_t capacity = 0;
-    if (clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(capacity), &capacity,
-                          nullptr) != CL_SUCCESS ||
-        capacity < tensor_bytes)
-      return;
-    std::vector<unsigned char> data(tensor_bytes);
-    read_resident_buffer(device, buffer, data.data(), tensor_bytes);
     const auto name = index < output_names.size() ? output_names[index]
                                                   : debug_name;
-    std::ofstream file(std::string(dir) + "/" + name + ".bin",
-                      std::ios::binary | std::ios::trunc);
-    file.write(reinterpret_cast<const char*>(data.data()),
-               static_cast<std::streamsize>(tensor_bytes));
-    file.close();
-    std::fprintf(stderr, "DUMP %s %d", name.c_str(), element_type);
-    for (const auto dim : shape) std::fprintf(stderr, " %lld", (long long)dim);
-    std::fprintf(stderr, " %zu\n", tensor_bytes);
+    dump_debug_tensor(device, buffer, name, tensor_bytes, element_type,
+                      shape);
   }
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
@@ -1819,8 +1835,25 @@ struct ResidentOp {
         lengths.assign(output_count, axis_size /
                                        static_cast<int64_t>(output_count));
       }
-      if (lengths.size() != output_count)
-        throw std::runtime_error("Dynamic Split size count mismatch");
+      // ORT drops Split outputs without consumers, so map each logical output
+      // to the context output that actually exists (by name).
+      std::vector<size_t> context_indices(lengths.size(), SIZE_MAX);
+      if (output_names.empty()) {
+        if (lengths.size() != output_count)
+          throw std::runtime_error("Dynamic Split size count mismatch");
+        for (size_t index = 0; index < lengths.size(); ++index)
+          context_indices[index] = index;
+      } else {
+        for (size_t logical = 0;
+             logical < lengths.size() && logical < logical_output_names.size();
+             ++logical)
+          for (size_t context_index = 0; context_index < output_names.size();
+               ++context_index)
+            if (output_names[context_index] == logical_output_names[logical]) {
+              context_indices[logical] = context_index;
+              break;
+            }
+      }
       size_t inner = 1, outer = 1, offset = 0;
       for (size_t dim = static_cast<size_t>(axis) + 1;
            dim < input_shape.size(); ++dim)
@@ -1829,7 +1862,7 @@ struct ResidentOp {
         outer *= static_cast<size_t>(input_shape[dim]);
       const auto element_size = tensor_element_size(info.GetElementType());
       std::vector<int64_t> out_shape = input_shape;
-      for (size_t output_index = 0; output_index < output_count;
+      for (size_t output_index = 0; output_index < lengths.size();
            ++output_index) {
         const auto axis_length = lengths[output_index];
         if (axis_length < 0 ||
@@ -1837,7 +1870,11 @@ struct ResidentOp {
                 static_cast<size_t>(input_shape[axis]))
           throw std::runtime_error("Dynamic Split sizes exceed axis length");
         out_shape[static_cast<size_t>(axis)] = axis_length;
-        auto output = ctx.GetOutput(output_index, out_shape);
+        if (context_indices[output_index] == SIZE_MAX) {
+          offset += static_cast<size_t>(axis_length);
+          continue;
+        }
+        auto output = ctx.GetOutput(context_indices[output_index], out_shape);
         void* output_data = output.GetTensorMutableRawData();
         const auto elements = output.GetTensorTypeAndShapeInfo().GetElementCount();
         if (elements > std::numeric_limits<size_t>::max() / element_size)
@@ -2595,6 +2632,8 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       return {};
     plan.dynamic_split = true;
     plan.split_axis = static_cast<int>(integer("axis", 0));
+    for (const auto& output : out)
+      plan.logical_output_names.push_back(output.GetName());
     if (in.size() > 1 && in[1] != nullptr) {
       if (!in[1].IsConstantInitializer()) return {};
       Ort::ConstValue split_value{nullptr};

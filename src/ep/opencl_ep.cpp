@@ -1935,6 +1935,15 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
             static_cast<size_t>(self->conv_dilations[0]),
             static_cast<size_t>(self->conv_dilations[1]),
             static_cast<size_t>(self->conv_groups), self->conv_silu);
+        {
+          const auto info = output.GetTensorTypeAndShapeInfo();
+          opencl_ep::dump_debug_tensor(
+              self->device, output.GetTensorMutableData<float>(),
+              self->debug_output_name,
+              info.GetElementCount() * sizeof(float),
+              static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT),
+              self->compiled_shape);
+        }
         g_elementwise_compute_counts[
             static_cast<size_t>(self->op)]
             .fetch_add(1, std::memory_order_relaxed);
@@ -2087,6 +2096,7 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   std::vector<int64_t> split_input_shape;
   std::vector<std::vector<int64_t>> split_output_shapes;
   std::vector<size_t> split_context_output_indices;
+  std::string debug_output_name;
   std::vector<int64_t> resize_input_shape;
   std::vector<float> resize_scales;
   std::vector<int64_t> softmax_shape;
@@ -3489,6 +3499,9 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
         info->conv_pads = std::move(conv_pads);
         info->conv_dilations = std::move(conv_dilations);
         info->conv_groups = conv_groups;
+        info->debug_output_name =
+            valid_conv_silu ? conv_silu_mul->GetOutputs()[0].GetName()
+                            : nodes[0].GetOutputs()[0].GetName();
       } else if (is_silu) {
         info->silu = true;
         info->compiled_shape = std::move(silu_shape);
