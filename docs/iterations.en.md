@@ -41,6 +41,7 @@ between processes may include clock variation.
 | K=4 | 69.47 / 207.57 | More barriers than K=8; K=8 gave 59.71 / 196.37 |
 | K=16/32 on the RTX 5090 | 26.4 / 27.2 | K=8 gave 31.9 ms; not adopted because of the K=16 driver fault |
 | K=16 + double buffer on the 3050 | 83.4 and a failure | ~11% faster, but failed on repeat; K=8 gave 93.9 |
+| K=16 reproduction campaign | ~115 inferences before failing | `download failed: -5`, nvlddmkm 153, node 194 (SiLU after Conv, shape ~P=400/K=2304/oc=256) |
 | 32 positions × 64 lanes | 140.1 / 244.3 | More workgroups but worse: 96.0 / 201.2 with 64 positions |
 | Forced split-K (4) | 133.3 / 259.7 | Worse than no split: 91.5 / 204.9 |
 | Automatic split-K on the RTX 5090 | 15.6–18.6 | No split: 31.1; fixed S=4: 23.4–24.4 |
