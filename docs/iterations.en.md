@@ -40,6 +40,7 @@ between processes may include clock variation.
 | Winograd F(2×2,3×3) | ratio 0.925 | 5 pairs on the RTX; ~8% slower, opt-in |
 | K=4 | 69.47 / 207.57 | More barriers than K=8; K=8 gave 59.71 / 196.37 |
 | K=16/32 on the RTX 5090 | 26.4 / 27.2 | K=8 gave 31.9 ms; not adopted because of the K=16 driver fault |
+| 32 positions × 64 lanes | 140.1 / 244.3 | More workgroups but worse: 96.0 / 201.2 with 64 positions |
 | 32 channel rows | 88.1 / 1036.9 | Register spilling; 16 rows gave 64.5 / 224.1 |
 | Dynamic Gemm/MatMul (JIT) | 49.4 / 99.6 | OCR control 52.2 / 98.9; within noise |
 | Dynamic Conv (JIT) | 60.2 / 95.9 | OCR control 61.4 / 95.0; within noise |
