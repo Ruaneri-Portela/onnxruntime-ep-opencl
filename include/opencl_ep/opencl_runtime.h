@@ -1,7 +1,16 @@
 #pragma once
 
+#ifndef CL_TARGET_OPENCL_VERSION
 #define CL_TARGET_OPENCL_VERSION 120
+#endif
+#if defined(__APPLE__) && __has_include(<OpenCL/cl.h>)
+#include <OpenCL/cl.h>
+#else
 #include <CL/cl.h>
+#endif
+
+#include <cstddef>
+#include <cstdint>
 
 #include <string>
 #include <vector>
