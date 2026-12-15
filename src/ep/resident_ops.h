@@ -872,10 +872,13 @@ struct ResidentOp {
         }
       }
       if (inferred_axis >= 0) {
-        if (known_product == 0 || input_count % known_product != 0)
+        if (input_count == 0)
+          requested[static_cast<size_t>(inferred_axis)] = 0;
+        else if (known_product == 0 || input_count % known_product != 0)
           throw std::runtime_error("Reshape inferred dimension is ambiguous");
-        requested[static_cast<size_t>(inferred_axis)] =
-            static_cast<int64_t>(input_count / known_product);
+        else
+          requested[static_cast<size_t>(inferred_axis)] =
+              static_cast<int64_t>(input_count / known_product);
       } else if (known_product != input_count) {
         throw std::runtime_error("Reshape changes the element count");
       }
@@ -913,12 +916,12 @@ struct ResidentOp {
       for (size_t axis = 0; axis < rank; ++axis) {
         const auto dim = static_cast<size_t>(input_shape[axis]);
         if (reduced[axis]) {
-          if (dim == 0 || reduction_count >
+          if (dim != 0 && reduction_count >
                               std::numeric_limits<size_t>::max() / dim)
             throw std::runtime_error("Reduction size overflow");
           reduction_count *= dim;
         } else {
-          if (dim == 0 || output_count >
+          if (dim != 0 && output_count >
                               std::numeric_limits<size_t>::max() / dim)
             throw std::runtime_error("Reduction output size overflow");
           output_count *= dim;
@@ -931,6 +934,7 @@ struct ResidentOp {
              << (integral ? "long" : "float") << "* x,__global "
              << (integral ? "long" : "float")
              << "* y){size_t i=get_global_id(0),rem=i,base=0;";
+      if (reduction_count == 0) kernel << "y[i]=0;return;";
       int output_axis = static_cast<int>(output_shape.size()) - 1;
       for (size_t reverse = rank; reverse > 0; --reverse) {
         const auto axis = reverse - 1;
@@ -1171,15 +1175,24 @@ struct ResidentOp {
       output_shape.resize(rank);
       dispatch_size = 1;
       for (size_t axis = 0; axis < rank; ++axis) {
-        const auto dim = std::max({cd[axis], ld[axis], rd[axis]});
-        if ((cd[axis] != 1 && cd[axis] != dim) ||
-            (ld[axis] != 1 && ld[axis] != dim) ||
-            (rd[axis] != 1 && rd[axis] != dim) || dim <= 0 ||
-            dispatch_size > std::numeric_limits<size_t>::max() /
-                                static_cast<size_t>(dim))
+        // 0 and 1 broadcast to 0 (empty tensor), so resolve the non-unit
+        // dimension explicitly instead of taking the maximum.
+        int64_t dim = 1;
+        for (const auto candidate : {cd[axis], ld[axis], rd[axis]}) {
+          if (candidate == 1) continue;
+          if (dim != 1 && candidate != dim)
+            throw std::runtime_error(
+                "Dynamic Where inputs are not broadcastable");
+          dim = candidate;
+        }
+        if (dim < 0)
           throw std::runtime_error("Dynamic Where inputs are not broadcastable");
         output_shape[axis] = dim;
-        dispatch_size *= static_cast<size_t>(dim);
+        const auto size = static_cast<size_t>(dim);
+        if (size != 0 && dispatch_size >
+                             std::numeric_limits<size_t>::max() / size)
+          throw std::runtime_error("Dynamic Where output size overflow");
+        dispatch_size *= size;
       }
       for (size_t axis = rank; axis > 1; --axis) {
         const auto prev = axis - 2;
@@ -1347,7 +1360,7 @@ struct ResidentOp {
           throw std::runtime_error("Dynamic ArgMax inner size overflow");
         inner *= size;
       }
-      if (axis_size == 0 || outer >
+      if (inner != 0 && outer >
               std::numeric_limits<size_t>::max() / inner)
         throw std::runtime_error("Dynamic ArgMax output size overflow");
       dispatch_size = outer * inner;
@@ -1357,14 +1370,19 @@ struct ResidentOp {
       else
         output_shape.erase(output_shape.begin() + axis);
       std::ostringstream kernel;
-      kernel << "__kernel void apply(__global const float* x,"
-                "__global long* y){size_t i=get_global_id(0);"
-                "ulong inner=" << inner << "UL,axis_size=" << axis_size
-             << "UL,outer=i/inner,inner_i=i%inner;"
-                "ulong base=outer*axis_size*inner+inner_i,best=0;"
-                "float value=x[base];for(ulong j=1;j<axis_size;++j)"
-                "if(x[base+j*inner]>value){value=x[base+j*inner];best=j;}"
-                "y[i]=(long)best;}";
+      if (axis_size == 0) {
+        kernel << "__kernel void apply(__global const float* x,"
+                  "__global long* y){size_t i=get_global_id(0);y[i]=0;}";
+      } else {
+        kernel << "__kernel void apply(__global const float* x,"
+                  "__global long* y){size_t i=get_global_id(0);"
+                  "ulong inner=" << inner << "UL,axis_size=" << axis_size
+               << "UL,outer=i/inner,inner_i=i%inner;"
+                  "ulong base=outer*axis_size*inner+inner_i,best=0;"
+                  "float value=x[base];for(ulong j=1;j<axis_size;++j)"
+                  "if(x[base+j*inner]>value){value=x[base+j*inner];best=j;}"
+                  "y[i]=(long)best;}";
+      }
       dispatch_source = kernel.str();
     } else if (dynamic_shape_transpose) {
       const auto input = input_at(0);
@@ -1378,20 +1396,25 @@ struct ResidentOp {
       for (size_t dim = rank; dim > 1; --dim) {
         const auto index = dim - 2;
         const auto next = static_cast<size_t>(input_shape[index + 1]);
-        if (next == 0 || input_strides[index + 1] >
+        if (next != 0 && input_strides[index + 1] >
                              std::numeric_limits<size_t>::max() / next)
           throw std::runtime_error("Dynamic Transpose stride overflow");
         input_strides[index] = input_strides[index + 1] * next;
       }
       output_shape.resize(rank);
       size_t elements = 1;
+      std::vector<int64_t> normalized_axes(copy_axes);
+      for (auto& perm_axis : normalized_axes)
+        if (perm_axis < 0) perm_axis += static_cast<int64_t>(rank);
       for (size_t axis = 0; axis < rank; ++axis) {
-        const auto input_axis = static_cast<size_t>(copy_axes[axis]);
-        if (input_axis >= rank || input_shape[input_axis] <= 0)
+        const auto perm_axis = normalized_axes[axis];
+        if (perm_axis < 0 || perm_axis >= static_cast<int64_t>(rank))
           throw std::runtime_error("Dynamic Transpose axis out of range");
+        const auto input_axis = static_cast<size_t>(perm_axis);
         output_shape[axis] = input_shape[input_axis];
         const auto dim = static_cast<size_t>(output_shape[axis]);
-        if (elements > std::numeric_limits<size_t>::max() / dim)
+        if (dim != 0 && elements >
+                            std::numeric_limits<size_t>::max() / dim)
           throw std::runtime_error("Dynamic Transpose element count overflow");
         elements *= dim;
       }
@@ -1408,7 +1431,8 @@ struct ResidentOp {
         kernel << "ulong q" << axis << "=rem%"
                << output_shape[axis] << "UL;rem/="
                << output_shape[axis] << "UL;offset+=q" << axis << "*"
-               << input_strides[static_cast<size_t>(copy_axes[axis])] << "UL;";
+               << input_strides[static_cast<size_t>(normalized_axes[axis])]
+               << "UL;";
       }
       kernel << "y[gid]=x[offset*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
@@ -1471,10 +1495,10 @@ struct ResidentOp {
           throw std::runtime_error("Dynamic Concat inner size overflow");
         inner *= size;
       }
-      if (axis_length == 0 || outer >
-              std::numeric_limits<size_t>::max() / axis_length ||
-          outer * axis_length >
-              std::numeric_limits<size_t>::max() / inner)
+      if ((axis_length != 0 &&
+           outer > std::numeric_limits<size_t>::max() / axis_length) ||
+          (inner != 0 && outer * axis_length >
+              std::numeric_limits<size_t>::max() / inner))
         throw std::runtime_error("Dynamic Concat output size overflow");
       const size_t output_elements = outer * axis_length * inner;
       if (output_elements > std::numeric_limits<size_t>::max() / element_size)
@@ -1612,10 +1636,17 @@ struct ResidentOp {
       output_shape.resize(rank);
       dispatch_size = 1;
       for (size_t axis = 0; axis < rank; ++axis) {
-        if (lhs_dims[axis] != rhs_dims[axis] &&
-            lhs_dims[axis] != 1 && rhs_dims[axis] != 1)
-          throw std::runtime_error("Dynamic binary inputs are not broadcastable");
-        output_shape[axis] = std::max(lhs_dims[axis], rhs_dims[axis]);
+        // 0 and 1 broadcast to 0 (empty tensor), so resolve the non-unit
+        // dimension explicitly instead of taking the maximum.
+        int64_t broadcast = 1;
+        for (const auto candidate : {lhs_dims[axis], rhs_dims[axis]}) {
+          if (candidate == 1) continue;
+          if (broadcast != 1 && candidate != broadcast)
+            throw std::runtime_error(
+                "Dynamic binary inputs are not broadcastable");
+          broadcast = candidate;
+        }
+        output_shape[axis] = broadcast;
         const auto dim = static_cast<size_t>(output_shape[axis]);
         if (dim != 0 && dispatch_size >
                             std::numeric_limits<size_t>::max() / dim)
