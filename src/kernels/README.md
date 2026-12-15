@@ -18,3 +18,28 @@ Conv uses implicit im2col with padded local tiles, group convolution, stride/dil
 Host must validate dimensions, legal op modes, buffer capacity, non-overlap of input/output except elementwise exact aliasing, signed coordinate arithmetic, group divisibility, all index/byte products and global geometry. Skip empty outputs. TeraScale2 uses uint/int addressing; all offsets/products and padded global coordinates must fit 32-bit and signed coordinates must fit int. Others use size_t/long. GEMM/MatMul strides and elementwise count use explicit uint on TeraScale2 and ulong elsewhere (cl_uint/cl_ulong host ABI). Internal size_t follows device width. Bias buffer must exist even when unused. Use actual device and kernel workgroup/local-memory limits; if not eligible choose a different candidate. No implicit fallback yet. Transpose launch global dimension 1 is ceil(rows/T)*8 (not round_up(rows,T)); local (T,8). Compare all kernels against CPU including odd dimensions, K tail, groups, strides, dilation, empty cases and NaNs. Pooling/Max/Min NaN semantics must be verified before dispatch. No claim of numerical parity or acceleration until tested on devices.
 
 Source layout: src/kernels/<vendor>/<generation>/<operator>.c and src/kernels/generic/<operator>.c.
+
+## Specialized shape paths (research revision)
+
+Each family adds conv1x1.c (no spatial divisions in tile loads, padded local storage), conv3x3_direct.c (register/vector output strip, no LDS/barriers), depthwise3x3.c (no cross-channel staging), and gemv.c (vectorized dot products with workgroup reduction for OCR). NVIDIA Ampere/Blackwell also include gemv_splitk.c; first launch global (M*WG,splits), local (WG,1), second launch global M after completion of first, temporary M*splits FP32. Choose splits>0, limit scratch and measure. These are separate candidate algorithms, not replacements for the original generic convolution/GEMM. All contracts require positive dimensions except explicitly supported K=0 GEMM, finite inputs, valid dummy bias buffers, checked indices and coordinates; no runtime integration. Use non-overlapping input/output except documented exact aliasing. For direct 3x3 finite inputs, compare padding and vector tails against CPU. No fast-math build flags.
+
+| Family | Pointwise local | Output tile P x OC | K | Direct/vector width | GEMV WG |
+|---|---|---|---|---|---|
+| generic | 8x8 | 8x8 | 8 | 1 | 32 |
+| Intel/Xe-LP | 16x4 | 32x8 | 8 | 2 | 64 |
+| NVIDIA/Ampere | 32x4 | 32x16 | 16 | 2 | 128 |
+| NVIDIA/Blackwell | 32x4 | 64x16 | 16 | 4 | 128 |
+| Qualcomm/A7xx | 8x8 | 16x8 | 8 | 4 | 64 |
+| AMD/TeraScale2 | 8x8 | 32x8 | 8 | 4 | 64 |
+| Apple/G16 | 16x4 | 32x8 | 16 | 4 | 64 |
+| AMD/RDNA2 | 16x4 | 32x4 | 8 | 2 | 64 |
+
+Research references (hardware principles; CUDA/Metal/SYCL-specific features are not assumed available in OpenCL):
+- Intel Xe-LP: https://www.intel.com/content/www/us/en/developer/articles/guide/lp-api-developer-optimization-guide.html — test low SLM/register pressure, compiler-selected SIMD widths; pointwise TX=16 as candidate.
+- NVIDIA: https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/ — coalescing and padded local tiles; https://docs.nvidia.com/cuda/ampere-tuning-guide/ and https://docs.nvidia.com/cuda/archive/12.9.0/blackwell-tuning-guide/index.html — compare occupancy and register reuse, without assuming CUDA tensor instructions, asynchronous copy or warp intrinsics available.
+- Qualcomm: https://www.qualcomm.com/news/onq/2016/06/better-opencl-performance-qualcomm-adreno-gpu-memory-optimization — vector loads and reducing redundant memory access; compare direct versus tiled kernels, not assume a fixed wave size. Target Adreno 732.
+- AMD RDNA: https://gpuopen.com/learn/rdna-performance-guide/ — wave32/64 and local bank conflicts; use small workgroups for 2-CU integrated graphics, compare register footprint and dispatch latency.
+- TeraScale2: use independent vector accumulator lanes and 32-bit checked coordinates, local memory only when reuse amortizes barriers; old driver and VLIW compiler require real testing. Avoid requiring FP64/FP16.
+- Apple: https://developer.apple.com/videos/play/tech-talks/10580/ — balance threadgroup memory and register occupancy. G16/G16S M4 Pro: test direct and tiled rather than relying on Metal-only features.
+
+Benchmark selection per operation, shape, driver and device: 20 warmups, 100 timed iterations; compare medians and p95 with baseline and CPU numerics, track kernel private/local memory, bytes and thermal stability. Evaluate small, irregular and large dimensions, including odd K, border/stride, tails, batch, group, optional bias/SiLU. No claim of optimum before device measurements. Standalone syntax checker: python3 src/kernels/check_syntax.py (clang required).
