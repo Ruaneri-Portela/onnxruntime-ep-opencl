@@ -17,8 +17,14 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <execinfo.h>
+#endif
 
 namespace opencl_ep {
 namespace {
@@ -408,6 +414,35 @@ cl_int profiled_write(CachedDeviceRuntime& runtime, cl_mem buffer,
   return status;
 }
 
+// Debug-only: log one stack per unique large-read site so GPU-to-CPU copies
+// that are not attributed to a resident partition can be identified.
+static void trace_read_stack(std::size_t size) {
+#if defined(__APPLE__) || defined(__linux__)
+  if (std::getenv("OPENCL_EP_TRACE_READ_STACKS") == nullptr) return;
+  static std::mutex mutex;
+  static std::unordered_set<std::string> seen;
+  void* frames[16];
+  const int count = backtrace(frames, 16);
+  char** symbols = backtrace_symbols(frames, count);
+  if (symbols == nullptr) return;
+  std::string key;
+  for (int i = 0; i < count; ++i) {
+    key += symbols[i] ? symbols[i] : "?";
+    key.push_back('\n');
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!seen.insert(key).second) {
+      free(symbols);
+      return;
+    }
+  }
+  std::fprintf(stderr, "READ size=%zu first-time stack:\n%s", size,
+               key.c_str());
+  free(symbols);
+#endif
+}
+
 cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
                      cl_bool blocking, std::size_t offset, std::size_t size,
                      void* data, cl_uint wait_count,
@@ -429,6 +464,7 @@ cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
   if (std::getenv("OPENCL_EP_TRACE_READS"))
     std::fprintf(stderr, "READ size=%zu blocking=%d origin=%s\n", size,
                  static_cast<int>(blocking), opencl_ep::host_read_origin);
+  trace_read_stack(size);
   const auto start = std::chrono::steady_clock::now();
   if (!runtime.profiling_enabled) {
     if (runtime.host_pinned_buffers) {
