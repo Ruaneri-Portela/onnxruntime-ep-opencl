@@ -2324,15 +2324,15 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       input_count <= UINT32_MAX && weight_count <= UINT32_MAX;
   const auto* gemm_setting = std::getenv("OPENCL_EP_GEMM");
   const auto* spatial_min_k_setting = std::getenv("OPENCL_EP_SPATIAL_MIN_K");
-  // Deep 3x3 layers measured much faster with the sliding-window kernel;
-  // 4096 is K = input_channels * 9, i.e. 512 input channels.
+  // Deep 3x3 layers looked much faster with the sliding-window kernel while
+  // the machine was throttled, but isolated measurements in a normal state are
+  // neutral (-1.5% on the RTX, 0% on the Iris) and negative on the 5090, so
+  // this stays opt-in via OPENCL_EP_SPATIAL_MIN_K.
   const std::size_t spatial_min_k = spatial_min_k_setting
       ? static_cast<std::size_t>(std::atoi(spatial_min_k_setting))
-      : 4096u;
+      : 0u;
   const bool prefer_spatial =
       spatial_shape && !device.quantized && spatial_min_k != 0 &&
-      // Large GPUs keep the split-K GEMM path, where it measured best.
-      (spatial_min_k_setting != nullptr || device.compute_units < 128) &&
       weight_count / output_channels >= spatial_min_k;
   const bool use_gemm = !gemm_setting || (*gemm_setting == '1' ||
       (pointwise_tiled && *gemm_setting == 'p') || (spatial && *gemm_setting == 's'));
