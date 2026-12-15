@@ -33,12 +33,34 @@ inline size_t tensor_element_size(ONNXTensorElementDataType type) {
   }
 }
 
-// Static, single-output kernels. Input slots refer to distinct partition inputs;
-// repeated initializers (notably initial_h and initial_c) share one slot.
+// Input slots refer to logical ONNX operands. The compiled partition may
+// deduplicate/reorder those operands; input_map binds names to context slots.
+// Standalone runtime-generated plans without a map use context indices.
 struct ResidentOp {
   std::string source;
   std::string prepare;
   std::vector<size_t> slots;
+  std::vector<size_t> input_map;
+  std::vector<std::string> input_names;
+  std::string origin;
+  void bind_inputs(const Ort::ConstNode& node, const Ort::ConstNode& partition) {
+    const auto logical = node.GetInputs();
+    const auto physical = partition.GetInputs();
+    origin = node.GetOperatorType() + " (" + node.GetName() + ")";
+    input_map.assign(logical.size(), std::numeric_limits<size_t>::max());
+    input_names.resize(logical.size());
+    for (size_t i = 0; i < logical.size(); ++i) {
+      if (!logical[i]) continue;
+      input_names[i] = logical[i].GetName();
+      if (input_names[i].empty()) continue;
+      for (size_t j = 0; j < physical.size(); ++j) {
+        if (physical[j] && physical[j].GetName() == input_names[i]) {
+          input_map[i] = j;
+          break;
+        }
+      }
+    }
+  }
   std::vector<int64_t> shape;
   size_t global{}, local{};
   // Packed LSTM workspace in float4 vectors; zero uses the batch-1 default.
@@ -136,6 +158,22 @@ struct ResidentOp {
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
     if (dynamic_split ? ctx.GetOutputCount() == 0 : ctx.GetOutputCount() != 1)
       throw std::runtime_error("Unexpected resident output count");
+    const size_t context_input_count = ctx.GetInputCount();
+    const size_t logical_input_count = input_map.empty() ? context_input_count : input_map.size();
+    const auto input_at = [&](size_t logical) {
+      const size_t physical = input_map.empty() ? logical :
+          logical < input_map.size() ? input_map[logical] : std::numeric_limits<size_t>::max();
+      const auto description = [&] {
+        return origin + " operand=" + std::to_string(logical) +
+            (logical < input_names.size() ? " name=" + input_names[logical] : "") +
+            " partition_inputs=" + std::to_string(context_input_count);
+      };
+      if (physical >= context_input_count)
+        throw std::runtime_error("Missing resident input: " + description());
+      auto input = ctx.GetInput(physical);
+      if (!input) throw std::runtime_error("Null resident input: " + description());
+      return input;
+    };
     std::vector<cl_mem> args;
     std::string dispatch_source = source;
     // ORT can hand host tensors to an EP kernel at graph boundaries; stage
@@ -143,8 +181,7 @@ struct ResidentOp {
     std::vector<std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)>>
         staged;
     for (auto slot : slots) {
-      if (slot >= ctx.GetInputCount()) throw std::runtime_error("Missing resident input");
-      auto input = ctx.GetInput(slot);
+      auto input = input_at(slot);
       cl_mem buffer =
           static_cast<cl_mem>(const_cast<void*>(input.GetTensorRawData()));
       if (!is_resident_buffer(device, buffer)) {
@@ -172,8 +209,8 @@ struct ResidentOp {
     std::vector<int64_t> output_shape = shape;
     size_t dispatch_size = global;
     if (dynamic_nms) {
-      const auto boxes_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
-      const auto scores_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
+      const auto boxes_info = input_at(0).GetTensorTypeAndShapeInfo();
+      const auto scores_info = input_at(1).GetTensorTypeAndShapeInfo();
       const auto boxes_shape = boxes_info.GetShape();
       const auto scores_shape = scores_info.GetShape();
       if (boxes_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
@@ -219,13 +256,13 @@ struct ResidentOp {
       }
       return;
     } else if (dynamic_resize_linear) {
-      const auto input_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
+      const auto input_info = input_at(0).GetTensorTypeAndShapeInfo();
       const auto input_shape = input_info.GetShape();
       if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
           input_shape.size() != 4 || args.size() != 2)
         throw std::runtime_error("Dynamic linear Resize expects NCHW float input");
       const auto sizes_info =
-          ctx.GetInput(resize_sizes_slot).GetTensorTypeAndShapeInfo();
+          input_at(resize_sizes_slot).GetTensorTypeAndShapeInfo();
       output_shape.resize(4);
       if (resize_from_scales) {
         if (sizes_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
@@ -287,9 +324,9 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       args = {args[0]};
     } else if (dynamic_roi_align) {
-      const auto image_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
-      const auto rois_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
-      const auto batch_info = ctx.GetInput(2).GetTensorTypeAndShapeInfo();
+      const auto image_info = input_at(0).GetTensorTypeAndShapeInfo();
+      const auto rois_info = input_at(1).GetTensorTypeAndShapeInfo();
+      const auto batch_info = input_at(2).GetTensorTypeAndShapeInfo();
       const auto image_shape = image_info.GetShape();
       const auto rois_shape = rois_info.GetShape();
       if (image_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
@@ -353,9 +390,9 @@ struct ResidentOp {
                 "(q*(1.f-lx)+z*lx)*ly;}";
       dispatch_source = kernel.str();
     } else if (dynamic_scatter_nd) {
-      const auto data_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
-      const auto indices_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
-      const auto updates_info = ctx.GetInput(2).GetTensorTypeAndShapeInfo();
+      const auto data_info = input_at(0).GetTensorTypeAndShapeInfo();
+      const auto indices_info = input_at(1).GetTensorTypeAndShapeInfo();
+      const auto updates_info = input_at(2).GetTensorTypeAndShapeInfo();
       const auto data_shape = data_info.GetShape();
       const auto indices_shape = indices_info.GetShape();
       const auto updates_shape = updates_info.GetShape();
@@ -404,20 +441,20 @@ struct ResidentOp {
              << "UL+tail];found=1;}}y[i]=found?value:x[i];}";
       dispatch_source = kernel.str();
     } else if (dynamic_pad) {
-      const auto input_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
+      const auto input_info = input_at(0).GetTensorTypeAndShapeInfo();
       const auto input_shape = input_info.GetShape();
       const auto rank = input_shape.size();
       if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-          rank == 0 || ctx.GetInputCount() != 3)
+          rank == 0 || logical_input_count != 3)
         throw std::runtime_error("Dynamic Pad expects rank-positive float input");
-      const auto pads_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
+      const auto pads_info = input_at(1).GetTensorTypeAndShapeInfo();
       if (pads_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
           pads_info.GetElementCount() != 2 * rank)
         throw std::runtime_error("Pad expects two int64 values per axis");
       std::vector<int64_t> pads(2 * rank);
       read_resident_buffer(device, args[1], pads.data(),
                            pads.size() * sizeof(int64_t));
-      const auto value_info = ctx.GetInput(2).GetTensorTypeAndShapeInfo();
+      const auto value_info = input_at(2).GetTensorTypeAndShapeInfo();
       if (value_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
           value_info.GetElementCount() != 1)
         throw std::runtime_error("Pad value must be a float scalar");
@@ -456,7 +493,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       args = {args[0], args[2]};
     } else if (dynamic_nonzero) {
-      const auto input_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
+      const auto input_info = input_at(0).GetTensorTypeAndShapeInfo();
       if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL)
         throw std::runtime_error("NonZero requires boolean input");
       const auto input_shape = input_info.GetShape();
@@ -493,14 +530,14 @@ struct ResidentOp {
       kernel << "return;}++found;}}";
       dispatch_source = kernel.str();
     } else if (dynamic_range) {
-      if (ctx.GetInputCount() != 3 || args.size() != 3)
+      if (logical_input_count != 3 || args.size() != 3)
         throw std::runtime_error("Range requires start, limit and delta");
-      const auto type = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetElementType();
+      const auto type = input_at(0).GetTensorTypeAndShapeInfo().GetElementType();
       if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
         throw std::runtime_error("Dynamic Range currently requires int64");
       int64_t values[3]{};
       for (size_t i = 0; i < 3; ++i) {
-        const auto info = ctx.GetInput(i).GetTensorTypeAndShapeInfo();
+        const auto info = input_at(i).GetTensorTypeAndShapeInfo();
         if (info.GetElementType() != type || !info.GetShape().empty())
           throw std::runtime_error("Range inputs must be int64 scalars");
         read_resident_buffer(device, args[i], &values[i], sizeof(int64_t));
@@ -528,7 +565,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       args.clear();
     } else if (dynamic_cumsum) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       int axis = cumsum_axis;
@@ -574,8 +611,8 @@ struct ResidentOp {
                 "y[i]=sum;}";
       dispatch_source = kernel.str();
     } else if (dynamic_gather_nd) {
-      const auto data = ctx.GetInput(0);
-      const auto indices = ctx.GetInput(1);
+      const auto data = input_at(0);
+      const auto indices = input_at(1);
       const auto data_info = data.GetTensorTypeAndShapeInfo();
       const auto indices_info = indices.GetTensorTypeAndShapeInfo();
       const auto data_shape = data_info.GetShape();
@@ -660,7 +697,7 @@ struct ResidentOp {
       kernel << "y[gid]=x[offset*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_maxpool) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       if (input_shape.size() != 4 ||
@@ -712,10 +749,10 @@ struct ResidentOp {
              << "UL+(ulong)w];best=fmax(best,v);}}y[i]=best;}";
       dispatch_source = kernel.str();
     } else if (dynamic_expand || dynamic_tile) {
-      if (ctx.GetInputCount() != 2 || args.size() != 2)
+      if (logical_input_count != 2 || args.size() != 2)
         throw std::runtime_error("Expand/Tile require data and shape inputs");
-      const auto data_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
-      const auto shape_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
+      const auto data_info = input_at(0).GetTensorTypeAndShapeInfo();
+      const auto shape_info = input_at(1).GetTensorTypeAndShapeInfo();
       if (shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
           shape_info.GetShape().size() != 1)
         throw std::runtime_error("Expand/Tile requires a 1D int64 shape input");
@@ -793,10 +830,10 @@ struct ResidentOp {
       kernel << "y[gid]=x[offset*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_reshape) {
-      if (ctx.GetInputCount() != 2 || args.size() != 2)
+      if (logical_input_count != 2 || args.size() != 2)
         throw std::runtime_error("Reshape requires data and shape inputs");
-      const auto data_info = ctx.GetInput(0).GetTensorTypeAndShapeInfo();
-      const auto shape_info = ctx.GetInput(1).GetTensorTypeAndShapeInfo();
+      const auto data_info = input_at(0).GetTensorTypeAndShapeInfo();
+      const auto shape_info = input_at(1).GetTensorTypeAndShapeInfo();
       if (shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
           shape_info.GetShape().size() != 1)
         throw std::runtime_error("Reshape requires a 1D int64 shape input");
@@ -846,7 +883,7 @@ struct ResidentOp {
       dispatch_size = input_count *
                       tensor_element_size(data_info.GetElementType());
     } else if (dynamic_reduce || dynamic_global_average_pool) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       const auto rank = input_shape.size();
@@ -936,7 +973,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       dispatch_size = output_count;
     } else if (dynamic_constant_of_shape) {
-      const auto shape_input = ctx.GetInput(0);
+      const auto shape_input = input_at(0);
       const auto shape_info = shape_input.GetTensorTypeAndShapeInfo();
       if (shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
           shape_info.GetShape().size() != 1)
@@ -975,7 +1012,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
     } else if (dynamic_size) {
       const auto input_shape =
-          ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetShape();
+          input_at(0).GetTensorTypeAndShapeInfo().GetShape();
       size_t count = 1;
       for (const auto dim : input_shape) {
         if (dim < 0 || (dim != 0 && count >
@@ -992,7 +1029,7 @@ struct ResidentOp {
       dispatch_size = 1;
     } else if (dynamic_shape_metadata) {
       const auto input_shape =
-          ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetShape();
+          input_at(0).GetTensorTypeAndShapeInfo().GetShape();
       const auto rank = static_cast<int64_t>(input_shape.size());
       int64_t begin = shape_start, end = shape_end;
       if (begin < 0) begin += rank;
@@ -1008,7 +1045,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       dispatch_size = static_cast<size_t>(end - begin);
     } else if (dynamic_slice) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       const auto rank = input_shape.size();
@@ -1069,7 +1106,7 @@ struct ResidentOp {
       kernel << "y[gid]=x[src*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_onehot) {
-      const auto indices = ctx.GetInput(0);
+      const auto indices = input_at(0);
       const auto indices_info = indices.GetTensorTypeAndShapeInfo();
       if (indices_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
         throw std::runtime_error("Dynamic OneHot requires int64 indices");
@@ -1088,7 +1125,7 @@ struct ResidentOp {
           throw std::runtime_error("Dynamic OneHot output size overflow");
         elements *= static_cast<size_t>(dim);
       }
-      const auto values_info = ctx.GetInput(2).GetTensorTypeAndShapeInfo();
+      const auto values_info = input_at(2).GetTensorTypeAndShapeInfo();
       const auto element_size = tensor_element_size(values_info.GetElementType());
       if (elements > std::numeric_limits<size_t>::max() / element_size)
         throw std::runtime_error("Dynamic OneHot byte size overflow");
@@ -1108,9 +1145,9 @@ struct ResidentOp {
                 "y[gid]=values[value*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_where) {
-      const auto condition = ctx.GetInput(0);
-      const auto lhs = ctx.GetInput(1);
-      const auto rhs = ctx.GetInput(2);
+      const auto condition = input_at(0);
+      const auto lhs = input_at(1);
+      const auto rhs = input_at(2);
       const auto condition_info = condition.GetTensorTypeAndShapeInfo();
       const auto lhs_info = lhs.GetTensorTypeAndShapeInfo();
       const auto rhs_info = rhs.GetTensorTypeAndShapeInfo();
@@ -1172,8 +1209,8 @@ struct ResidentOp {
              << "UL+byte]:z[iz*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_gather) {
-      const auto data = ctx.GetInput(0);
-      const auto indices = ctx.GetInput(1);
+      const auto data = input_at(0);
+      const auto indices = input_at(1);
       const auto data_info = data.GetTensorTypeAndShapeInfo();
       const auto indices_info = indices.GetTensorTypeAndShapeInfo();
       if (indices_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
@@ -1236,7 +1273,7 @@ struct ResidentOp {
                 "y[gid]=x[src*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_softmax) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
         throw std::runtime_error("Dynamic Softmax requires float input");
@@ -1273,7 +1310,7 @@ struct ResidentOp {
                 "for(ulong j=0;j<inner;++j)y[base+j]=exp(x[base+j]-m)/sum;}";
       dispatch_source = kernel.str();
     } else if (dynamic_argmax) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
         throw std::runtime_error("Dynamic ArgMax requires float input");
@@ -1317,7 +1354,7 @@ struct ResidentOp {
                 "y[i]=(long)best;}";
       dispatch_source = kernel.str();
     } else if (dynamic_shape_transpose) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       const auto rank = input_shape.size();
@@ -1363,7 +1400,7 @@ struct ResidentOp {
       kernel << "y[gid]=x[offset*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_single_concat) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       output_shape = info.GetShape();
       dispatch_size = info.GetElementCount() *
@@ -1372,15 +1409,15 @@ struct ResidentOp {
           "__kernel void apply(__global const uchar* x,__global uchar* y){"
           "size_t i=get_global_id(0);y[i]=x[i];}";
     } else if (dynamic_shape_concat) {
-      if (ctx.GetInputCount() == 0 || concat_axis < 0)
+      if (logical_input_count == 0 || concat_axis < 0)
         throw std::runtime_error("Invalid dynamic Concat inputs");
       std::vector<Ort::ConstValue> inputs;
       std::vector<std::vector<int64_t>> input_shapes;
       size_t element_size = 0;
-      inputs.reserve(ctx.GetInputCount());
-      input_shapes.reserve(ctx.GetInputCount());
-      for (size_t i = 0; i < ctx.GetInputCount(); ++i) {
-        inputs.push_back(ctx.GetInput(i));
+      inputs.reserve(logical_input_count);
+      input_shapes.reserve(logical_input_count);
+      for (size_t i = 0; i < logical_input_count; ++i) {
+        inputs.push_back(input_at(i));
         auto info = inputs.back().GetTensorTypeAndShapeInfo();
         const auto bytes = tensor_element_size(info.GetElementType());
         if (i != 0 && bytes != element_size)
@@ -1456,7 +1493,7 @@ struct ResidentOp {
       dispatch_source = kernel.str();
     } else if (dynamic_float_unary || dynamic_bool_unary ||
                dynamic_cast_i64_float) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto input_info = input.GetTensorTypeAndShapeInfo();
       const auto expected_type = dynamic_cast_i64_float
           ? cast_input_type
@@ -1467,9 +1504,9 @@ struct ResidentOp {
       output_shape = input_info.GetShape();
       dispatch_size = input_info.GetElementCount();
     } else if (dynamic_clip || dynamic_integral_clip) {
-      const auto value = ctx.GetInput(0);
-      const auto minimum = ctx.GetInput(1);
-      const auto maximum = ctx.GetInput(2);
+      const auto value = input_at(0);
+      const auto minimum = input_at(1);
+      const auto maximum = input_at(2);
       const auto value_info = value.GetTensorTypeAndShapeInfo();
       const auto min_info = minimum.GetTensorTypeAndShapeInfo();
       const auto max_info = maximum.GetTensorTypeAndShapeInfo();
@@ -1536,8 +1573,8 @@ struct ResidentOp {
     } else if (dynamic_float_binary || dynamic_integral_binary ||
                dynamic_bool_binary ||
                dynamic_compare) {
-      const auto lhs = ctx.GetInput(0);
-      const auto rhs = ctx.GetInput(1);
+      const auto lhs = input_at(0);
+      const auto rhs = input_at(1);
       const auto lhs_info = lhs.GetTensorTypeAndShapeInfo();
       const auto rhs_info = rhs.GetTensorTypeAndShapeInfo();
       const auto expected_type = dynamic_bool_binary
@@ -1624,7 +1661,7 @@ struct ResidentOp {
       kernel << "y[i]=" << expression << ";}";
       dispatch_source = kernel.str();
     } else if (dynamic_shape_copy) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto input_info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = input_info.GetShape();
       const auto element_size = tensor_element_size(input_info.GetElementType());
@@ -1666,7 +1703,7 @@ struct ResidentOp {
       }
     }
     if (dynamic_split) {
-      const auto input = ctx.GetInput(0);
+      const auto input = input_at(0);
       const auto info = input.GetTensorTypeAndShapeInfo();
       const auto input_shape = info.GetShape();
       int axis = split_axis;
@@ -2112,21 +2149,12 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     } else if (type(in[3]) != i64) {
       return {};
     }
-    // Empty-named optional inputs are omitted from the kernel context and
-    // repeated tensors (e.g. the same empty initializer twice) share one slot.
-    const auto runtime_slot = [&](int index) {
-      std::unordered_set<std::string> seen;
-      for (int i = 0; i < index; ++i) {
-        const auto& input = in[static_cast<size_t>(i)];
-        if (input != nullptr && !input.GetName().empty())
-          seen.insert(input.GetName());
-      }
-      return seen.size();
-    };
+    // Keep logical ONNX positions; bind_inputs resolves optional and repeated
+    // values against the actual fused partition.
     plan.dynamic_resize_linear = true;
     plan.resize_from_scales = from_scales;
-    plan.resize_sizes_slot = static_cast<int>(runtime_slot(sizes_index));
-    plan.slots = {runtime_slot(0), runtime_slot(sizes_index)};
+    plan.resize_sizes_slot = sizes_index;
+    plan.slots = {0, static_cast<size_t>(sizes_index)};
     plan.global = 0;
     plan.source =
         "__kernel void apply(__global const float* x,__global float* y){"
@@ -2791,7 +2819,7 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     plan.workspace_vectors = lstm.workspace_vectors;
     plan.global = lstm.global;
     plan.local = lstm.local;
-    plan.slots={0,1,2,3,4,in[h].GetName()==in[h+1].GetName()?4u:5u};
+    plan.slots={0,1,2,3,h,h+1};
   } else return {};
   if (plan.source.empty())
     plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
