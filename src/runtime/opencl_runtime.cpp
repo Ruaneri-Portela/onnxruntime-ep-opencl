@@ -79,6 +79,11 @@ uint64_t event_duration_ns(cl_event event) {
   return static_cast<uint64_t>(end - start);
 }
 
+struct WinogradWeight {
+  cl_mem buffer{};
+  std::size_t bytes{};
+};
+
 struct CachedDeviceRuntime {
   cl_context context{};
   cl_command_queue queue{};
@@ -95,6 +100,9 @@ struct CachedDeviceRuntime {
   std::unordered_map<std::string, cl_program> programs;
   std::unordered_map<std::size_t, std::vector<cl_mem>> free_buffers;
   std::unordered_map<std::string, cl_mem> constant_buffers;
+  // F(2x2,3x3) transforms of immutable weights, evicted with their source.
+  std::unordered_map<cl_mem, std::unordered_map<std::string, WinogradWeight>>
+      winograd_weights;
   std::size_t pooled_bytes{};
   std::size_t constant_bytes{};
 
@@ -126,6 +134,9 @@ struct CachedDeviceRuntime {
       for (const auto buffer : entry.second) clReleaseMemObject(buffer);
     }
     for (const auto& entry : constant_buffers) clReleaseMemObject(entry.second);
+    for (const auto& source : winograd_weights)
+      for (const auto& entry : source.second)
+        clReleaseMemObject(entry.second.buffer);
     for (const auto& entry : programs) clReleaseProgram(entry.second);
     if (queue) clReleaseCommandQueue(queue);
     if (context) clReleaseContext(context);
@@ -747,6 +758,14 @@ void release_resident_buffer(cl_mem buffer) noexcept {
     if (it == runtime.resident_sizes.end()) continue;
     const auto bytes = it->second;
     runtime.resident_sizes.erase(it);
+    const auto transformed = runtime.winograd_weights.find(buffer);
+    if (transformed != runtime.winograd_weights.end()) {
+      for (const auto& entry : transformed->second) {
+        runtime.resident_sizes.erase(entry.second.buffer);
+        clReleaseMemObject(entry.second.buffer);
+      }
+      runtime.winograd_weights.erase(transformed);
+    }
     runtime.recycle_buffer(buffer, bytes);
     return;
   }
@@ -1912,6 +1931,236 @@ void execute_resident_transpose(const DeviceInfo& device, cl_mem input,
   execute_transpose_impl(device, input, output, input_shape, permutation, true);
 }
 
+namespace {
+
+// Winograd F(2x2,3x3) for stride-1, pad-1, group-1 convolutions.
+// One workgroup has 128 lanes = 16 transform positions x 8 channel blocks.
+// Each lane accumulates kTiles tiles x kChannelBlock channels in registers.
+// The weight transform is cached per weight buffer and evicted when ORT
+// releases it.
+bool winograd_conv2d(const DeviceInfo& device, const float* input,
+                     const float* weights, const float* bias, float* output,
+                     std::size_t input_channels, std::size_t output_channels,
+                     std::size_t input_height, std::size_t input_width,
+                     std::size_t output_height, std::size_t output_width,
+                     bool apply_silu) {
+  constexpr std::size_t kTiles = 8;
+  constexpr std::size_t kChannelBlock = 8;
+  const std::size_t tiles_x = (output_width + 1) / 2;
+  const std::size_t tile_count = ((output_height + 1) / 2) * tiles_x;
+  const std::size_t tile_groups = (tile_count + kTiles - 1) / kTiles;
+  const std::size_t channel_groups = (output_channels + 63) / 64;
+  const std::size_t input_bytes =
+      input_channels * input_height * input_width * sizeof(float);
+  const std::size_t weight_bytes =
+      output_channels * input_channels * 9 * sizeof(float);
+  const std::size_t output_bytes =
+      output_channels * output_height * output_width * sizeof(float);
+
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& runtime = cache.for_device(device);
+  cl_int status = CL_SUCCESS;
+  cl_mem input_buffer =
+      runtime.tensor_buffer(device, input, input_bytes, &status);
+  cl_mem weight_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer(device, weights, weight_bytes, &status) : nullptr;
+  cl_mem output_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer(device, output, output_bytes, &status) : nullptr;
+  cl_mem bias_buffer = nullptr;
+  const bool has_bias = bias != nullptr;
+  if (has_bias && status == CL_SUCCESS) {
+    const std::size_t bias_bytes = output_channels * sizeof(float);
+    bias_buffer = runtime.tensor_buffer(device, bias, bias_bytes, &status);
+    if (status != CL_SUCCESS) {
+      status = CL_SUCCESS;
+      bool persistent = false;
+      bool recyclable = false;
+      bias_buffer = runtime.constant_buffer(bias, bias_bytes, &status,
+                                            &persistent, &recyclable);
+    }
+  }
+
+  WinogradWeight* transformed = nullptr;
+  const std::string key =
+      std::to_string(input_channels) + "x" + std::to_string(output_channels);
+  if (status == CL_SUCCESS) {
+    auto& slot = runtime.winograd_weights[weight_buffer][key];
+    if (!slot.buffer) {
+      slot.bytes = 16 * input_channels * output_channels * sizeof(float);
+      cl_mem buffer = runtime.acquire_buffer(slot.bytes, &status);
+      if (status == CL_SUCCESS) {
+        runtime.resident_sizes.emplace(buffer, slot.bytes);
+        const std::string source =
+            "__kernel void winograd_weights(__global const float* g,"
+            "__global float* u,uint icn,uint ocn){"
+            "uint i=get_global_id(0),p=i%16,pair=i/16,oc=pair%ocn,ic=pair/ocn;"
+            "__global const float* w=g+((oc*icn+ic)*9);"
+            "float g00=w[0],g01=w[1],g02=w[2],g10=w[3],g11=w[4],g12=w[5],"
+            "g20=w[6],g21=w[7],g22=w[8];"
+            "uint ri=p/4,q=p%4;float r0,r1,r2;"
+            "if(ri==0){r0=g00;r1=g01;r2=g02;}"
+            "else if(ri==1){r0=.5f*(g00+g10+g20);r1=.5f*(g01+g11+g21);r2=.5f*(g02+g12+g22);}"
+            "else if(ri==2){r0=.5f*(g00-g10+g20);r1=.5f*(g01-g11+g21);r2=.5f*(g02-g12+g22);}"
+            "else{r0=g20;r1=g21;r2=g22;}"
+            "u[(ic*16+p)*ocn+oc]=q==0?r0:(q==1?.5f*(r0+r1+r2):(q==2?.5f*(r0-r1+r2):r2));}";
+        cl_program program = cache.program_for(runtime, device, source);
+        cl_kernel kernel =
+            runtime.kernel_for(program, source, "winograd_weights", &status);
+        if (kernel) {
+          const cl_mem weight_arg = weight_buffer;
+          const cl_uint icn = static_cast<cl_uint>(input_channels);
+          const cl_uint ocn = static_cast<cl_uint>(output_channels);
+          status = clSetKernelArg(kernel, 0, sizeof(weight_arg), &weight_arg);
+          if (status == CL_SUCCESS)
+            status = clSetKernelArg(kernel, 1, sizeof(buffer), &buffer);
+          if (status == CL_SUCCESS)
+            status = clSetKernelArg(kernel, 2, sizeof(icn), &icn);
+          if (status == CL_SUCCESS)
+            status = clSetKernelArg(kernel, 3, sizeof(ocn), &ocn);
+          const std::size_t global = input_channels * output_channels * 16;
+          if (status == CL_SUCCESS)
+            status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
+                                     nullptr, 0, nullptr, nullptr);
+          clReleaseKernel(kernel);
+        }
+        if (status != CL_SUCCESS) {
+          runtime.resident_sizes.erase(buffer);
+          runtime.recycle_buffer(buffer, slot.bytes);
+          slot = {};
+        } else {
+          slot.buffer = buffer;
+        }
+      }
+    }
+    if (slot.buffer) {
+      transformed = &slot;
+    } else {
+      runtime.winograd_weights[weight_buffer].erase(key);
+    }
+  }
+  if (status != CL_SUCCESS || !input_buffer || !weight_buffer ||
+      !output_buffer || !transformed)
+    throw std::runtime_error("Winograd convolution setup failed");
+
+  std::ostringstream s;
+  s << "__kernel void conv2d(__global const float* x,__global const float* u,"
+    << (has_bias ? "__global const float* b," : "")
+    << "__global float* y){"
+    << "const uint IC=" << input_channels << ",OC=" << output_channels
+    << ",H=" << input_height << ",W=" << input_width
+    << ",OH=" << output_height << ",OW=" << output_width
+    << ",TX=" << tiles_x << ",TG=" << tile_groups << ";"
+       "uint t=get_local_id(0),g=get_group_id(0),p=t/8,ocb=t%8;"
+       "uint tb=g%TG,og=g/TG;"
+       "__local float V[8][16][9];"
+       "__local float Ml[16][2][65];"
+       "float m[8][8]={{0}};"
+       "for(uint c0=0;c0<IC;c0+=8){"
+       "if(t<64){uint ch=t/8,tt=t%8,tile=tb*8+tt;"
+       "uint oy=(tile/TX)*2,ox=(tile%TX)*2;int iy=(int)oy-1,ix=(int)ox-1;";
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const int index = i * 4 + j;
+      s << "int yy" << index << "=iy+" << i << ",xx" << index << "=ix+" << j
+        << ";float d" << index << "=(yy" << index << ">=0&&yy" << index
+        << "<(int)H&&xx" << index << ">=0&&xx" << index
+        << "<(int)W)?x[(c0+ch)*H*W+yy" << index << "*(int)W+xx" << index
+        << "]:0.f;";
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    s << "float e" << i << "0=d" << i * 4 << "-d" << i * 4 + 2 << ",e" << i
+      << "1=d" << i * 4 + 1 << "+d" << i * 4 + 2 << ",e" << i << "2=d"
+      << i * 4 + 2 << "-d" << i * 4 + 1 << ",e" << i << "3=d" << i * 4 + 1
+      << "-d" << i * 4 + 3 << ";";
+  }
+  const int pair[4][2] = {{0, 2}, {1, 2}, {2, 1}, {1, 3}};
+  const char signs[4] = {'-', '+', '-', '-'};
+  for (int j = 0; j < 4; ++j) {
+    for (int i = 0; i < 4; ++i) {
+      s << "V[ch][" << i * 4 + j << "][tt]=e" << pair[i][0] << j << signs[i]
+        << "e" << pair[i][1] << j << ";";
+    }
+  }
+  s << "}"
+       "barrier(CLK_LOCAL_MEM_FENCE);"
+       "for(uint ch=0;ch<8;++ch){if(c0+ch<IC){";
+  for (std::size_t o = 0; o < kChannelBlock; ++o) {
+    s << "float u" << o << "=u[((c0+ch)*16+p)*OC+min(og*64+ocb*8+" << o
+      << ",OC-1)];";
+  }
+  for (std::size_t tt = 0; tt < kTiles; ++tt) {
+    s << "float v" << tt << "=V[ch][p][" << tt << "];";
+    for (std::size_t o = 0; o < kChannelBlock; ++o) {
+      s << "m[" << tt << "][" << o << "]=fma(u" << o << ",v" << tt << ",m["
+        << tt << "][" << o << "]);";
+    }
+  }
+  s << "}}barrier(CLK_LOCAL_MEM_FENCE);}";
+  for (int half = 0; half < 4; ++half) {
+    s << "{";
+    for (int tt = 0; tt < 2; ++tt) {
+      for (int o = 0; o < 8; ++o) {
+        s << "Ml[p][" << tt << "][ocb*8+" << o << "]=m[" << half * 2 + tt
+          << "][" << o << "];";
+      }
+    }
+    s << "barrier(CLK_LOCAL_MEM_FENCE);"
+         "uint tt=t/64,ol=t%64,oc=og*64+ol;"
+         "float M00=Ml[0][tt][ol],M01=Ml[1][tt][ol],M02=Ml[2][tt][ol],M03=Ml[3][tt][ol];"
+         "float M10=Ml[4][tt][ol],M11=Ml[5][tt][ol],M12=Ml[6][tt][ol],M13=Ml[7][tt][ol];"
+         "float M20=Ml[8][tt][ol],M21=Ml[9][tt][ol],M22=Ml[10][tt][ol],M23=Ml[11][tt][ol];"
+         "float M30=Ml[12][tt][ol],M31=Ml[13][tt][ol],M32=Ml[14][tt][ol],M33=Ml[15][tt][ol];"
+         "float T00=M00+M10+M20,T01=M01+M11+M21,T02=M02+M12+M22,T03=M03+M13+M23;"
+         "float T10=M10-M20-M30,T11=M11-M21-M31,T12=M12-M22-M32,T13=M13-M23-M33;"
+         "float y00=T00+T01+T02,y01=T01-T02-T03,y10=T10+T11+T12,y11=T11-T12-T13;";
+    if (has_bias) {
+      s << "float bv=b[min(oc,OC-1)];y00+=bv;y01+=bv;y10+=bv;y11+=bv;";
+    }
+    if (apply_silu) {
+      s << "y00/=(1.f+exp(-y00));y01/=(1.f+exp(-y01));"
+           "y10/=(1.f+exp(-y10));y11/=(1.f+exp(-y11));";
+    }
+    s << "if(oc<OC){uint tile=tb*8+" << half * 2
+      << "+tt,oy=(tile/TX)*2,ox=(tile%TX)*2;__global float* base=y+oc*OH*OW;"
+         "if(oy<OH&&ox<OW)base[oy*OW+ox]=y00;"
+         "if(oy<OH&&ox+1<OW)base[oy*OW+ox+1]=y01;"
+         "if(oy+1<OH&&ox<OW)base[(oy+1)*OW+ox]=y10;"
+         "if(oy+1<OH&&ox+1<OW)base[(oy+1)*OW+ox+1]=y11;}"
+         "barrier(CLK_LOCAL_MEM_FENCE);}";
+  }
+  s << "}";
+
+  const std::string source = s.str();
+  cl_program program = cache.program_for(runtime, device, source);
+  cl_kernel kernel = runtime.kernel_for(program, source, "conv2d", &status);
+  if (!kernel || status != CL_SUCCESS)
+    throw std::runtime_error("Winograd kernel creation failed");
+  cl_uint argument = 0;
+  status = clSetKernelArg(kernel, argument++, sizeof(input_buffer), &input_buffer);
+  const cl_mem transformed_buffer = transformed->buffer;
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, argument++, sizeof(transformed_buffer),
+                            &transformed_buffer);
+  if (status == CL_SUCCESS && has_bias)
+    status = clSetKernelArg(kernel, argument++, sizeof(bias_buffer), &bias_buffer);
+  if (status == CL_SUCCESS)
+    status = clSetKernelArg(kernel, argument++, sizeof(output_buffer), &output_buffer);
+  const std::size_t local = 128;
+  const std::size_t global = tile_groups * channel_groups * local;
+  if (status == CL_SUCCESS)
+    status = profiled_kernel(runtime, kernel, 1, nullptr, &global, &local, 0,
+                             nullptr, nullptr);
+  clReleaseKernel(kernel);
+  if (status != CL_SUCCESS)
+    throw std::runtime_error("Winograd conv enqueue failed");
+  ++runtime.conv_profile.calls;
+  return true;
+}
+
+}  // namespace
+
 void execute_conv2d(const DeviceInfo& device, const float* input,
                     const float* weights, const float* bias, float* output,
                     std::size_t batches, std::size_t input_channels,
@@ -1950,6 +2199,19 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   const std::size_t output_count =
       product({batches, output_channels, output_height, output_width});
   const std::size_t blocks_x = (output_width + 3) / 4;
+  const char* winograd_setting = std::getenv("OPENCL_EP_WINOGRAD");
+  if (device.resident && !device.quantized && winograd_setting &&
+      std::string(winograd_setting) != "0" && batches == 1 && groups == 1 &&
+      kernel_height == 3 && kernel_width == 3 && stride_height == 1 &&
+      stride_width == 1 && dilation_height == 1 && dilation_width == 1 &&
+      pad_top == 1 && pad_left == 1 && output_channels % 8 == 0 &&
+      input_count <= INT32_MAX && weight_count <= INT32_MAX &&
+      output_count <= INT32_MAX) {
+    winograd_conv2d(device, input, weights, bias, output, input_channels,
+                    output_channels, input_height, input_width, output_height,
+                    output_width, apply_silu);
+    return;
+  }
   const char* pointwise_setting =
       std::getenv("OPENCL_EP_CONV_POINTWISE");
   const bool pointwise_tiled_enabled =

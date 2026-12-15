@@ -1668,6 +1668,7 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
   try {
     if (factory.hardware_devices_.size() != factory.devices_.size()) {
       factory.hardware_devices_.assign(factory.devices_.size(), nullptr);
+      factory.owned_hardware_devices_.assign(factory.devices_.size(), nullptr);
     }
     size_t emitted = 0;
     for (size_t i = 0; i < factory.devices_.size() && emitted < capacity; ++i) {
@@ -1695,17 +1696,21 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
         // O build do ORT pode nao registrar nenhum hardware device de GPU
         // (ex.: Android, onde so a CPU aparece). A API do EP permite criar um
         // device virtual dentro de GetSupportedDevices para ancorar o EP.
-        OrtHardwareDevice* created = nullptr;
-        OrtStatus* create_status = factory.ep_api_.CreateHardwareDevice(
-            OrtHardwareDeviceType_GPU, opencl_device.vendor_id,
-            static_cast<uint32_t>(i), opencl_device.vendor_name.c_str(),
-            nullptr, &created);
-        if (create_status != nullptr) return create_status;
+        // Reutiliza por indice: GetSupportedDevices pode ser chamado de novo
+        // para outras sessoes e nao deve duplicar o mesmo device.
+        OrtHardwareDevice* created = factory.owned_hardware_devices_[i];
         if (created == nullptr) {
-          return status(factory.api_, ORT_EP_FAIL,
-                        "Could not create OpenCL hardware device");
+          OrtStatus* create_status = factory.ep_api_.CreateHardwareDevice(
+              OrtHardwareDeviceType_GPU, opencl_device.vendor_id,
+              static_cast<uint32_t>(i), opencl_device.vendor_name.c_str(),
+              nullptr, &created);
+          if (create_status != nullptr) return create_status;
+          if (created == nullptr) {
+            return status(factory.api_, ORT_EP_FAIL,
+                          "Could not create OpenCL hardware device");
+          }
+          factory.owned_hardware_devices_[i] = created;
         }
-        factory.owned_hardware_devices_.push_back(created);
         match = created;
       }
       factory.hardware_devices_[i] = match;
@@ -1963,7 +1968,11 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
       for (const auto& node : nodes) {
         if (node.GetOperatorType()=="LSTM" || node.GetOperatorType()=="QuantizeLinear") {
           ep.device_.blocked_sums=true;
-          break;
+        }
+        if (node.GetOperatorType()=="QuantizeLinear") {
+          // Requantization amplifies tiny rounding differences, so keep the
+          // accumulation order of the direct kernels in quantized graphs.
+          ep.device_.quantized=true;
         }
       }
     }

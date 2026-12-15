@@ -37,6 +37,7 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | 128 posições × 256 lanes | ~126 / 191 | Pior que 64 posições; não adotado |
 | Duplo buffer em memória local | ~55,5 / ~188 | Neutro dentro do ruído; `OPENCL_EP_PIPELINE=0` por padrão |
 | Cargas float4 no Gemm/MatMul | ~41,6 / — | A/B 41,6 vs 43,75 ms; dentro do ruído, mantido |
+| Winograd F(2×2,3×3) | razão 0,925 | 5 pares na RTX; ~8% mais lento, opt-in |
 
 A RTX 3050 operou a 1740 MHz (máximo 2100) e 16–22 W sob carga, com
 59–64 °C. A variação entre processos chegou a dezenas de por cento em OCR e

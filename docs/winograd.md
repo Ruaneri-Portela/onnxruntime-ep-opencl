@@ -42,9 +42,11 @@ peso, o que exige integração com `release_resident_buffer`.
 
 ## Conclusão
 
-Um F(2,3) ingênuo tende a empatar ou perder para o GEMM atual. Para valer, ele
-precisaria de transformadas register-blocked, V em memória local com padding
-de banco e vetorização explícita por fabricante - um projeto próprio, com
-testes diferenciais por etapa antes de entrar na bateria. Enquanto isso, a
-convolução direta com 16 linhas de canal na NVIDIA (ganho medido de ~20%) é o
-padrão.
+O kernel foi implementado atrás de `OPENCL_EP_WINOGRAD=1` e passou nos modelos
+FP32 nas duas GPUs. Em cinco pares intercalados na RTX, a razão mediana
+direto/Winograd foi 0,925: cerca de 8% mais lento. Um lote anterior chegou a
+favorecê-lo, mas a máquina varia muito entre processos. Ele também divergiu
+nos grafos quantizados (a requantização amplifica o arredondamento), por isso
+é desabilitado quando há QuantizeLinear. Fica opt-in e o GEMM direto continua
+o padrão. Para valer, precisaria de V com padding de banco, vetorização
+explícita e menos barreiras - um projeto próprio.

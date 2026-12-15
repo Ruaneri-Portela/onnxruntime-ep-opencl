@@ -42,8 +42,11 @@ buffer, which requires integration with `release_resident_buffer`.
 
 ## Conclusion
 
-A naive F(2,3) tends to tie or lose against the current GEMM. To pay off it
-would need register-blocked transforms, V in padded local memory and explicit
-per-vendor vectorization - a project of its own, with differential tests per
-stage before joining the suite. Meanwhile, direct convolution with 16 channel
-rows on NVIDIA (~20% measured gain) is the default.
+The kernel was implemented behind `OPENCL_EP_WINOGRAD=1` and passed the FP32
+models on both GPUs. In five interleaved pairs on the RTX, the median
+direct/Winograd ratio was 0.925: about 8% slower. One earlier batch favored
+it, but the machine varies a lot between processes. It also diverged on
+quantized graphs (requantization amplifies rounding), so it is disabled when
+a QuantizeLinear is present. It stays opt-in and direct GEMM remains the
+default. To pay off it would need bank-padded V, explicit vectorization and
+fewer barriers - a project of its own.

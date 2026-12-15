@@ -21,6 +21,7 @@ struct DeviceInfo {
   std::string opencl_c_version;
   bool resident{};
   bool blocked_sums{};
+  bool quantized{};
 };
 
 struct ConvProfileStats {

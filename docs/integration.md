@@ -98,6 +98,9 @@ O valor volta a 8 se a dimensão não for divisível pela profundidade escolhida
 superaram 64 e ficam experimentais. `OPENCL_EP_PIPELINE=1` ativa duplo buffer
 em memória local no GEMM (neutro nas medições; padrão desligado).
 `OPENCL_EP_GEMM_VEC=0` desativa as cargas `float4` do Gemm/MatMul residente.
+`OPENCL_EP_WINOGRAD=1` ativa o Winograd F(2×2,3×3) para Conv 3×3 stride 1
+com groups=1, desligado por padrão e nunca aplicado a grafos
+quantizados. Ver [análise e resultado](winograd.md).
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.
