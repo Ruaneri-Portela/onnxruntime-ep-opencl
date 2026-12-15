@@ -79,8 +79,9 @@ Mesmo modelo `best.onnx`, FP32, 20 execuções aquecidas ou uma rodada do runner
 | WSL Ubuntu | RTX 3050 (PoCL CUDA) | 119,9 ms | 421 ms | — |
 | WSL Ubuntu | PoCL CPU (i7-12700H) | 4.163 ms | 421 ms | — |
 
-Todos os casos com número passaram na comparação diferencial contra a CPU do
-host. O WebGPU do mercotainer usa o adaptador NVIDIA via Vulkan, e na iGPU AMD
+No mercotainer, o protocolo 20+100 confirmou o split-K automático: OpenCL
+p50 16,55/16,85 ms contra WebGPU 25,73/25,54 ms (1,55×). Todos os casos com
+número passaram na comparação diferencial contra a CPU do host. O WebGPU do mercotainer usa o adaptador NVIDIA via Vulkan, e na iGPU AMD
 foi medido no adaptador 1 (611,1 ms). Os subgrafos `If` do OCR continuam na CPU em todos os hosts,
 pelas formas dinâmicas.
 
