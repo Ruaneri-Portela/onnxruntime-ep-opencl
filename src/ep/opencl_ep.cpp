@@ -2969,8 +2969,9 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
       const bool qdq=nodes.size()==2 && (nodes[0].GetOperatorType()=="QuantizeLinear" ||
                                         nodes[1].GetOperatorType()=="QuantizeLinear");
       if (ep.device_.resident && (nodes.size()==1 || qdq)) {
-        auto plan = opencl_ep::make_resident_op(
-            nodes[qdq && nodes[1].GetOperatorType()=="QuantizeLinear" ? 1 : 0], qdq);
+        const auto& source_node =
+            nodes[qdq && nodes[1].GetOperatorType()=="QuantizeLinear" ? 1 : 0];
+        auto plan = opencl_ep::make_resident_op(source_node, qdq);
         if (plan.global || plan.dynamic_shape_copy ||
             plan.dynamic_float_unary || plan.dynamic_float_binary ||
             plan.dynamic_integral_binary ||
@@ -2994,6 +2995,15 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
             plan.dynamic_scatter_nd || plan.dynamic_roi_align ||
             plan.dynamic_resize_linear || plan.dynamic_nms) {
           auto info = std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
+          plan.bind_inputs(source_node, Ort::ConstNode(fused_nodes[i]));
+          if (std::getenv("OPENCL_EP_TRACE")) {
+            std::fprintf(stderr, "Resident partition %s: %s logical=%zu\n",
+                         Ort::ConstNode(fused_nodes[i]).GetName().c_str(),
+                         plan.origin.c_str(), plan.input_map.size());
+            for (size_t j = 0; j < plan.input_map.size(); ++j)
+              std::fprintf(stderr, "  operand=%zu name=%s context_slot=%zu\n",
+                           j, plan.input_names[j].c_str(), plan.input_map[j]);
+          }
           info->extra = std::move(plan);
           infos[i] = info.release();
           continue;
