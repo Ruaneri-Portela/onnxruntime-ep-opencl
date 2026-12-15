@@ -147,6 +147,7 @@ struct ResidentOp {
   bool dynamic_split{};
   bool dynamic_shape_metadata{};
   bool dynamic_constant_of_shape{};
+  bool constant_shape_static{};
   bool dynamic_reduce{};
   bool dynamic_global_average_pool{};
   bool dynamic_size{};
@@ -175,6 +176,8 @@ struct ResidentOp {
   bool dynamic_gather_nd{};
   int gather_nd_batch_dims{};
   bool reshape_allowzero{};
+  bool reshape_target_static{};
+  std::vector<int64_t> reshape_target_shape;
   int cumsum_axis{};
   bool cumsum_exclusive{};
   bool cumsum_reverse{};
@@ -230,6 +233,7 @@ struct ResidentOp {
   }
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
+    const HostReadOrigin read_origin(origin.empty() ? "run" : origin.c_str());
     // Extra outputs are graph outputs added for debugging; they alias the
     // primary output and are filled after dispatch (see OPENCL_EP_DUMP_EXTRA).
     const bool extra_outputs =
@@ -903,19 +907,27 @@ struct ResidentOp {
       kernel << "y[gid]=x[offset*" << element_size << "UL+byte];}";
       dispatch_source = kernel.str();
     } else if (dynamic_reshape) {
-      if (logical_input_count != 2 || args.size() != 2)
-        throw std::runtime_error("Reshape requires data and shape inputs");
       const auto data_info = input_at(0).GetTensorTypeAndShapeInfo();
-      const auto shape_info = input_at(1).GetTensorTypeAndShapeInfo();
-      if (shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-          shape_info.GetShape().size() != 1)
-        throw std::runtime_error("Reshape requires a 1D int64 shape input");
-      const auto shape_count = shape_info.GetElementCount();
-      std::vector<int64_t> requested(shape_count);
-      if (shape_count)
-        read_resident_buffer(device, args[1], requested.data(),
-                             shape_count * sizeof(int64_t));
-      args.erase(args.begin() + 1);
+      std::vector<int64_t> requested;
+      if (reshape_target_static) {
+        if (args.size() != 1)
+          throw std::runtime_error("Static-target Reshape expects only data");
+        requested = reshape_target_shape;
+      } else {
+        if (logical_input_count != 2 || args.size() != 2)
+          throw std::runtime_error("Reshape requires data and shape inputs");
+        const auto shape_info = input_at(1).GetTensorTypeAndShapeInfo();
+        if (shape_info.GetElementType() !=
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+            shape_info.GetShape().size() != 1)
+          throw std::runtime_error("Reshape requires a 1D int64 shape input");
+        const auto shape_count = shape_info.GetElementCount();
+        requested.resize(shape_count);
+        if (shape_count)
+          read_resident_buffer(device, args[1], requested.data(),
+                               shape_count * sizeof(int64_t));
+        args.erase(args.begin() + 1);
+      }
       const auto input_shape = data_info.GetShape();
       const auto input_count = data_info.GetElementCount();
       int inferred_axis = -1;
@@ -1062,20 +1074,30 @@ struct ResidentOp {
       dispatch_source = kernel.str();
       dispatch_size = output_count;
     } else if (dynamic_constant_of_shape) {
-      const auto shape_input = input_at(0);
-      const auto shape_info = shape_input.GetTensorTypeAndShapeInfo();
-      if (shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-          shape_info.GetShape().size() != 1)
-        throw std::runtime_error("ConstantOfShape requires an int64 shape vector");
-      const auto count = shape_info.GetElementCount();
-      std::vector<int64_t> dimensions(count);
-      const auto shape_bytes = count * sizeof(int64_t);
-      if (shape_bytes) {
-        if (args.empty())
-          throw std::runtime_error("Missing ConstantOfShape shape buffer");
-        read_resident_buffer(device, args[0], dimensions.data(), shape_bytes);
+      std::vector<int64_t> dimensions;
+      if (constant_shape_static) {
+        // The inferred output shape is fully static; no device read needed.
+        dimensions = shape;
+        args.clear();
+      } else {
+        const auto shape_input = input_at(0);
+        const auto shape_info = shape_input.GetTensorTypeAndShapeInfo();
+        if (shape_info.GetElementType() !=
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+            shape_info.GetShape().size() != 1)
+          throw std::runtime_error(
+              "ConstantOfShape requires an int64 shape vector");
+        const auto count = shape_info.GetElementCount();
+        dimensions.resize(count);
+        const auto shape_bytes = count * sizeof(int64_t);
+        if (shape_bytes) {
+          if (args.empty())
+            throw std::runtime_error("Missing ConstantOfShape shape buffer");
+          read_resident_buffer(device, args[0], dimensions.data(),
+                               shape_bytes);
+        }
+        args.clear();
       }
-      args.clear();
       size_t elements = 1;
       for (const auto dim : dimensions) {
         if (dim < 0 || (dim != 0 && elements >
@@ -2578,7 +2600,18 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       return {};
     plan.dynamic_reshape = true;
     plan.reshape_allowzero = integer("allowzero", 0) != 0;
-    plan.slots = {0, 1};
+    // A fully static inferred output shape needs no device-side read of the
+    // shape tensor at runtime.
+    const auto output_shape = shape(out[0]);
+    if (!output_shape.empty() &&
+        std::all_of(output_shape.begin(), output_shape.end(),
+                    [](int64_t dim) { return dim > 0; })) {
+      plan.reshape_target_static = true;
+      plan.reshape_target_shape = output_shape;
+      plan.slots = {0};
+    } else {
+      plan.slots = {0, 1};
+    }
     plan.global = 0;
     plan.source =
         "__kernel void apply(__global const uchar* x,__global uchar* y){"
@@ -2629,7 +2662,14 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     }
     if (plan.constant_value_type != type(out[0])) return {};
     plan.dynamic_constant_of_shape = true;
-    plan.slots = {0};
+    if (!plan.shape.empty() &&
+        std::all_of(plan.shape.begin(), plan.shape.end(),
+                    [](int64_t dim) { return dim > 0; })) {
+      plan.constant_shape_static = true;
+      plan.slots.clear();
+    } else {
+      plan.slots = {0};
+    }
     plan.global = 0;
     plan.source = "__kernel void apply(__global uchar* y){y[0]=0;}";
   } else if (shape_metadata) {

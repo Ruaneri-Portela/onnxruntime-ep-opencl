@@ -1339,6 +1339,9 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
     }
     try {
       Ort::KernelContext context(raw_context);
+      const opencl_ep::HostReadOrigin read_origin(
+          self->extra.origin.empty() ? "compute"
+                                     : self->extra.origin.c_str());
       if (self->extra.global || self->extra.dynamic_shape_copy ||
           self->extra.dynamic_float_unary ||
           self->extra.dynamic_bool_unary ||

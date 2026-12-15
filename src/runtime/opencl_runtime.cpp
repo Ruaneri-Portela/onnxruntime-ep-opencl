@@ -426,6 +426,9 @@ cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
     return status;
   }
   cl_event event = nullptr;
+  if (std::getenv("OPENCL_EP_TRACE_READS"))
+    std::fprintf(stderr, "READ size=%zu blocking=%d origin=%s\n", size,
+                 static_cast<int>(blocking), opencl_ep::host_read_origin);
   const auto start = std::chrono::steady_clock::now();
   if (!runtime.profiling_enabled) {
     if (runtime.host_pinned_buffers) {

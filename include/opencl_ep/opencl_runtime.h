@@ -97,6 +97,22 @@ void execute_resident_elementwise(const DeviceInfo& device, ElementwiseOp op,
                                   std::size_t element_count);
 // True when buffer is a live allocation owned by this device's cached runtime.
 bool is_resident_buffer(const DeviceInfo& device, cl_mem buffer);
+// Debug-only: labels host reads with the partition currently executing so
+// OPENCL_EP_TRACE_READS can attribute GPU-to-CPU copies.
+inline thread_local const char* host_read_origin = "other";
+
+class HostReadOrigin {
+ public:
+  explicit HostReadOrigin(const char* origin) : previous_(host_read_origin) {
+    if (origin != nullptr) host_read_origin = origin;
+  }
+  ~HostReadOrigin() { host_read_origin = previous_; }
+  HostReadOrigin(const HostReadOrigin&) = delete;
+  HostReadOrigin& operator=(const HostReadOrigin&) = delete;
+
+ private:
+  const char* previous_;
+};
 
 void release_resident_buffer(cl_mem buffer) noexcept;
 ConvProfileStats get_conv_profile_stats(uint32_t vendor_id);
