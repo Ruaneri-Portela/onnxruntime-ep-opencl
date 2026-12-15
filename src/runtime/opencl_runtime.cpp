@@ -476,9 +476,13 @@ cl_int profiled_kernel(CachedDeviceRuntime& runtime, cl_kernel kernel,
   const auto start = std::chrono::steady_clock::now();
   if (!runtime.profiling_enabled) {
     if (event_out) *event_out = nullptr;
-    return clEnqueueNDRangeKernel(runtime.queue, kernel, dimensions, offset,
-                                  global, local, wait_count, wait_list,
-                                  nullptr);
+    const cl_int status = clEnqueueNDRangeKernel(
+        runtime.queue, kernel, dimensions, offset, global, local, wait_count,
+        wait_list, nullptr);
+    // Diagnostic: serialize every dispatch to rule out async hazards.
+    if (status == CL_SUCCESS && std::getenv("OPENCL_EP_SYNC"))
+      clFinish(runtime.queue);
+    return status;
   }
   const cl_int status = clEnqueueNDRangeKernel(
       runtime.queue, kernel, dimensions, offset, global, local, wait_count,
@@ -711,6 +715,8 @@ cl_mem allocate_resident_buffer(const DeviceInfo& device, std::size_t bytes) {
     clReleaseMemObject(buffer);
     throw;
   }
+  if (std::getenv("OPENCL_EP_TRACE_ALLOC"))
+    std::fprintf(stderr, "ALLOC %p %zu\n", static_cast<void*>(buffer), bytes);
   return buffer;
 }
 
@@ -873,6 +879,8 @@ void release_resident_buffer(cl_mem buffer) noexcept {
     auto it = runtime.resident_sizes.find(buffer);
     if (it == runtime.resident_sizes.end()) continue;
     const auto bytes = it->second;
+    if (std::getenv("OPENCL_EP_TRACE_ALLOC"))
+      std::fprintf(stderr, "FREE %p\n", static_cast<void*>(buffer));
     runtime.resident_sizes.erase(it);
     const auto transformed = runtime.winograd_weights.find(buffer);
     if (transformed != runtime.winograd_weights.end()) {

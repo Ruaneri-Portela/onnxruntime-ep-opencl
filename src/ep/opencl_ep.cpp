@@ -1379,10 +1379,15 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
              std::any_of(self->conv_slots.begin(), self->conv_slots.end(),
                          [&](size_t slot) { return slot >= context.GetInputCount(); }))
           : context.GetInputCount() != expected_inputs;
+      size_t expected_outputs = 1;
+      if (self->split) {
+        expected_outputs = self->split_output_shapes.size();
+        for (const auto index : self->split_context_output_indices)
+          if (index == SIZE_MAX) --expected_outputs;
+      }
       if (!self->dynamic_lstm && !self->dynamic_gridsample &&
           (input_arity_mismatch ||
-           context.GetOutputCount() !=
-               (self->split ? self->split_output_shapes.size() : 1))) {
+           context.GetOutputCount() != expected_outputs)) {
         std::ostringstream message;
         message << "OpenCL operator arity mismatch: op="
                 << static_cast<int>(self->op)
@@ -1428,6 +1433,10 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         }
         std::vector<float*> split_outputs;
         std::vector<std::vector<size_t>> output_shapes;
+        std::vector<std::unique_ptr<_cl_mem, decltype(
+            &opencl_ep::release_resident_buffer)>>
+            discarded_buffers;
+        std::vector<std::vector<float>> discarded_host;
         split_outputs.reserve(self->split_output_shapes.size());
         output_shapes.reserve(self->split_output_shapes.size());
         for (size_t i = 0; i < self->split_output_shapes.size(); ++i) {
@@ -1435,6 +1444,27 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
               i < self->split_context_output_indices.size()
                   ? self->split_context_output_indices[i]
                   : i;
+          if (context_output_index == SIZE_MAX) {
+            size_t elements = 1;
+            for (const auto dim : self->split_output_shapes[i])
+              elements *= static_cast<size_t>(dim);
+            if (self->device.resident) {
+              discarded_buffers.emplace_back(
+                  opencl_ep::allocate_resident_buffer(
+                      self->device, elements * sizeof(float)),
+                  opencl_ep::release_resident_buffer);
+              split_outputs.push_back(reinterpret_cast<float*>(
+                  discarded_buffers.back().get()));
+            } else {
+              discarded_host.emplace_back(elements, 0.0F);
+              split_outputs.push_back(discarded_host.back().data());
+            }
+            std::vector<size_t> shape;
+            for (const auto dim : self->split_output_shapes[i])
+              shape.push_back(static_cast<size_t>(dim));
+            output_shapes.push_back(std::move(shape));
+            continue;
+          }
           auto output_value = context.GetOutput(
               context_output_index, self->split_output_shapes[i]);
           split_outputs.push_back(output_value.GetTensorMutableData<float>());
@@ -3231,8 +3261,10 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
                 return partition_output.GetName() == node_output.GetName();
               });
           if (found == partition_outputs.end()) {
-            throw std::runtime_error(
-                "Split output missing from compiled partition outputs");
+            // ORT drops Split outputs that no consumer uses; keep the slot so
+            // offsets stay aligned but discard the written data.
+            split_context_output_indices.push_back(SIZE_MAX);
+            continue;
           }
           split_context_output_indices.push_back(static_cast<size_t>(
               std::distance(partition_outputs.begin(), found)));

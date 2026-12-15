@@ -1824,6 +1824,12 @@ struct ResidentOp {
       return;
     void* output_data = output.GetTensorMutableRawData();
     cl_mem output_buffer = static_cast<cl_mem>(output_data);
+    if (std::getenv("OPENCL_EP_TRACE")) {
+      for (size_t slot = 0; slot < args.size(); ++slot)
+        if (args[slot] == output_buffer)
+          std::fprintf(stderr,
+                       "OpenCL EP: output aliases input slot %zu\n", slot);
+    }
     std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> staged_output(
         nullptr, release_resident_buffer);
     bool copy_output_to_host = !is_resident_buffer(device, output_buffer);
@@ -1970,7 +1976,7 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       {"Concat",13},{"Transpose",13},{"Softmax",13},{"Gather",13},
       {"Where",16},
       {"And",7},{"Or",7},{"Not",1},{"Equal",13},{"Greater",13},
-      {"GreaterOrEqual",16},{"Less",13},{"Slice",13},{"Split",18},
+      {"GreaterOrEqual",16},{"Less",13},{"Slice",13},{"Split",13},
       {"Max",13},{"Min",13},{"Shape",15},{"ConstantOfShape",9},{"Clip",13},
       {"ReduceMax",18},{"ReduceMin",18},{"ReduceSum",13},{"ReduceMean",18},
       {"Reshape",14},{"Expand",13},{"Tile",13},{"MaxPool",12},
@@ -1979,7 +1985,13 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       {"Resize",18},{"NonMaxSuppression",11},
       {"Range",11}};
   const auto schema = supported.find(op);
-  if (schema == supported.end() || n.GetSinceVersion()!=schema->second ||
+  // Split-18 is the same kernel as Split-13 apart from the num_outputs
+  // attribute, which the planner already derives from the outputs.
+  const bool version_matches =
+      schema != supported.end() &&
+      (n.GetSinceVersion() == schema->second ||
+       (op == "Split" && n.GetSinceVersion() == 18));
+  if (!version_matches ||
       (!n.GetDomain().empty() && n.GetDomain() != "ai.onnx")) return {};
   const auto in = n.GetInputs(), out = n.GetOutputs();
   if (in.empty() || out.empty() || in[0]==nullptr || out[0]==nullptr) return {};
