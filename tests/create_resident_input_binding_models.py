@@ -109,3 +109,20 @@ empty_broadcast_case("expand_empty", "Expand", ["empty", "target"], [target])
 lo = helper.make_tensor("lo", TensorProto.FLOAT, [], [-1.0])
 hi = helper.make_tensor("hi", TensorProto.FLOAT, [], [1.0])
 empty_broadcast_case("clip_empty", "Clip", ["empty", "lo", "hi"], [lo, hi])
+
+# Transpose must accept zeros in each axis, including the innermost axis.
+for empty_axis in (1, 2, 3):
+    name = "transpose_empty_axis_" + str(empty_axis)
+    dims = list(shape)
+    dims[empty_axis] = 0
+    perm = [3, 2, 1, 0]
+    nodes = [helper.make_node("Slice", ["x", "start", "end", "axis"], ["empty"]),
+             helper.make_node("Transpose", ["empty"], ["y"], perm=perm, name=name)]
+    const = [helper.make_tensor(k, TensorProto.INT64, [1], [v])
+             for k, v in (("start", 0), ("end", 0), ("axis", empty_axis))]
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [dims[i] for i in perm])
+    graph = helper.make_graph(nodes, name, [x], [y], const,
+                              value_info=[helper.make_tensor_value_info("empty", TensorProto.FLOAT, dims)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+    checker.check_model(model)
+    save(model, args.output / (name + ".onnx"))
