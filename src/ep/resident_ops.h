@@ -87,6 +87,22 @@ T attribute(const Ort::ConstNode& n, const char* name, T fallback) {
   return fallback;
 }
 
+// GridSample kernel shared by the static path and the runtime JIT. The data
+// tensor is [n,1,32,100] and the grid [n,32,100,2], both flattened, so one
+// work-item per data element works for any batch size.
+inline ResidentOp make_gridsample_op(std::size_t n) {
+  ResidentOp plan;
+  if (n == 0 || n > static_cast<std::size_t>(INT32_MAX) / 3200) return plan;
+  plan.shape = {static_cast<int64_t>(n), 1, 32, 100};
+  plan.global = n * 3200;
+  plan.slots = {0, 1};
+  plan.source = R"(__kernel void apply(__global const float* x,__global const float* g,__global float* y){uint i=get_global_id(0),n=i/3200;
+      float u=clamp((g[2*i]+1.f)*49.5f,0.f,99.f),v=clamp((g[2*i+1]+1.f)*15.5f,0.f,31.f);
+      int a=(int)u,b=(int)v,c=min(99,a+1),d=min(31,b+1);
+      y[i]=mix(mix(x[n*3200+b*100+a],x[n*3200+b*100+c],u-a),mix(x[n*3200+d*100+a],x[n*3200+d*100+c],u-a),v-b);})";
+  return plan;
+}
+
 // Gemm/MatMul kernel shared by the static capability path and the
 // runtime JIT used for dynamic shapes. Slots are [x, w, (b)].
 inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
@@ -237,13 +253,9 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
   } else if (op=="GridSample") {
     if (x!=Shape{1,1,32,100} || in.size()!=2 || type(in[1])!=fp || shape(in[1])!=Shape{1,32,100,2} ||
         text("padding_mode")!="border" || text("mode")!="bilinear" || integer("align_corners",0)!=1) return {};
-    args += "__global const float* g,";
-    plan.slots.push_back(1);
-    body << R"(
-      float u=clamp((g[2*i]+1.f)*49.5f,0.f,99.f),v=clamp((g[2*i+1]+1.f)*15.5f,0.f,31.f);
-      int a=(int)u,b=(int)v,c=min(99,a+1),d=min(31,b+1);
-      y[i]=mix(mix(x[b*100+a],x[b*100+c],u-a),mix(x[d*100+a],x[d*100+c],u-a),v-b);
-    )";
+    auto gridsample = make_gridsample_op(1);
+    plan.source = std::move(gridsample.source);
+    plan.slots = std::move(gridsample.slots);
   } else if (op=="LSTM") {
     // ONNX IOFC order, one synchronized workgroup per direction.
     if (x.size()!=3 || x[0]!=26 || x[1]!=1 || (x[2]!=512 && x[2]!=256) ||

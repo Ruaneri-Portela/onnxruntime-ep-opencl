@@ -1095,6 +1095,34 @@ static bool dynamic_gemm_enabled() {
   return setting == nullptr || std::string(setting) != "0";
 }
 
+static bool dynamic_gridsample_node(const Ort::ConstNode& node) {
+  if (node.GetOperatorType() != "GridSample" ||
+      (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx"))
+    return false;
+  const auto inputs = node.GetInputs();
+  const auto outputs = node.GetOutputs();
+  if (inputs.size() != 2 || outputs.size() != 1 || !inputs[0] || !inputs[1] ||
+      !outputs[0])
+    return false;
+  const auto tensor = [](const Ort::ConstValueInfo& value) {
+    return value.TypeInfo().GetTensorTypeAndShapeInfo();
+  };
+  constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  if (tensor(inputs[0]).GetElementType() != fp ||
+      tensor(inputs[1]).GetElementType() != fp)
+    return false;
+  const auto x = tensor(inputs[0]).GetShape();
+  const auto g = tensor(inputs[1]).GetShape();
+  if (x.size() != 4 || g.size() != 4) return false;
+  if ((x[1] > 0 && x[1] != 1) || (g[3] > 0 && g[3] != 2)) return false;
+  if ((x[2] > 0 && g[1] > 0 && x[2] != g[1]) ||
+      (x[3] > 0 && g[2] > 0 && x[3] != g[2]))
+    return false;
+  return opencl_ep::attribute(node, "padding_mode", std::string{}) == "border" &&
+         opencl_ep::attribute(node, "mode", std::string{}) == "bilinear" &&
+         opencl_ep::attribute(node, "align_corners", int64_t{0}) == 1;
+}
+
 static bool dynamic_gemm_node(const Ort::ConstNode& node) {
   const auto op = node.GetOperatorType();
   if ((op != "Gemm" && op != "MatMul") ||
@@ -1140,6 +1168,9 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   // Runtime-specialized Conv for dynamic shapes.
   bool dynamic_conv{};
   std::vector<size_t> conv_slots;
+  // Runtime-specialized GridSample for dynamic batch.
+  bool dynamic_gridsample{};
+  std::vector<size_t> gridsample_slots;
 
   OrtStatus* run_dynamic_gemm(Ort::KernelContext& context) {
     const auto x = context.GetInput(gemm_slots[0]);
@@ -1540,6 +1571,39 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         g_elementwise_compute_counts[
             static_cast<size_t>(self->op)]
             .fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      if (self->dynamic_gridsample) {
+        const auto data = context.GetInput(self->gridsample_slots[0]);
+        const auto grid = context.GetInput(self->gridsample_slots[1]);
+        const auto d_info = data.GetTensorTypeAndShapeInfo();
+        const auto g_info = grid.GetTensorTypeAndShapeInfo();
+        constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        const auto d_shape = d_info.GetShape();
+        const auto g_shape = g_info.GetShape();
+        if (d_info.GetElementType() != fp || g_info.GetElementType() != fp ||
+            d_shape.size() != 4 || g_shape.size() != 4 || d_shape[1] != 1 ||
+            d_shape[2] != 32 || d_shape[3] != 100 || g_shape[3] != 2 ||
+            g_shape[0] != d_shape[0] || g_shape[1] != 32 || g_shape[2] != 100)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic GridSample shape mismatch");
+        const std::string key = "gs" + std::to_string(d_shape[0]);
+        opencl_ep::ResidentOp plan;
+        {
+          std::lock_guard<std::mutex> lock(self->dynamic_mutex);
+          auto found = self->dynamic_plans.find(key);
+          if (found == self->dynamic_plans.end()) {
+            plan = opencl_ep::make_gridsample_op(
+                static_cast<std::size_t>(d_shape[0]));
+            if (plan.source.empty())
+              return status(self->api, ORT_INVALID_ARGUMENT,
+                            "OpenCL dynamic GridSample is unsupported");
+            plan.slots = self->gridsample_slots;
+            found = self->dynamic_plans.emplace(key, std::move(plan)).first;
+          }
+          plan = found->second;
+        }
+        plan.run(self->device, context);
         return nullptr;
       }
       if (self->dynamic_conv) {
@@ -2550,7 +2614,10 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
              bool b = false;
              return dynamic_conv_node(node, w, s, p, d, g, b) &&
                     !conv2d_node(node, x, w, y, s, p, d, g, b);
-           }());
+           }()) ||
+          (ep.device_.resident && dynamic_gemm_enabled() &&
+           dynamic_gridsample_node(node) &&
+           opencl_ep::make_resident_op(node).global == 0);
       if (!supported && std::getenv("OPENCL_EP_TRACE"))
         std::fprintf(stderr, "Rejected %s %s\n", node.GetOperatorType().c_str(), node.GetName().c_str());
       if (supported) {
@@ -2699,6 +2766,24 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           infos[i] = info.release();
           continue;
         }
+      }
+      if (ep.device_.resident && nodes.size() == 1 &&
+          dynamic_gemm_enabled() && dynamic_gridsample_node(nodes[0]) &&
+          opencl_ep::make_resident_op(nodes[0]).global == 0) {
+        const auto node_inputs = nodes[0].GetInputs();
+        const auto inputs = Ort::ConstNode(fused_nodes[i]).GetInputs();
+        const auto slot = [&](const std::string& name) -> size_t {
+          for (size_t j = 0; j < inputs.size(); ++j)
+            if (inputs[j].GetName() == name) return j;
+          throw std::runtime_error("Missing dynamic GridSample input: " + name);
+        };
+        auto info =
+            std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
+        info->dynamic_gridsample = true;
+        info->gridsample_slots = {slot(node_inputs[0].GetName()),
+                                  slot(node_inputs[1].GetName())};
+        infos[i] = info.release();
+        continue;
       }
       std::vector<int64_t> silu_shape;
       const Ort::ConstNode* conv_silu_conv = nullptr;
