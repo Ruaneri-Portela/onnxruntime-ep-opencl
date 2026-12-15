@@ -60,5 +60,6 @@ latência. Os arquivos INT8 são menores, mas ainda usam convoluções FP32.
 - `src/ep/opencl_ep.cpp`: registro, seleção da GPU, particionamento e callbacks.
 - `src/ep/resident_ops.h`: operações adicionais de OCR e quantização.
 - `src/runtime/opencl_runtime.cpp`: kernels, filas, eventos e pool de buffers.
+- `src/kernels/`: [estrutura de fontes OpenCL C por vendor e geração](src/kernels/README.md).
 - `include/opencl_ep/`: interfaces de alocação, transferência e execução.
 - `tests/`: runners ORT, micrografos e scripts PowerShell.

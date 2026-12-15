@@ -1,0 +1,4 @@
+#pragma once
+namespace opencl_ep::kernels {
+inline constexpr char add_probe[] = R"CLSRC(@OPENCL_EP_ADD_KERNEL@)CLSRC";
+}

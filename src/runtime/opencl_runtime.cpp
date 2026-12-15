@@ -1,4 +1,5 @@
 #include "opencl_ep/opencl_runtime.h"
+#include "kernel_sources.h"
 
 #include <algorithm>
 #include <charconv>
@@ -993,10 +994,7 @@ double run_add_probe(const DeviceInfo& device, std::size_t element_count,
     release_context();
     throw std::runtime_error("clCreateCommandQueue failed");
   }
-  const char* source =
-      "__kernel void add(__global const float* a, __global const float* b, "
-      "__global float* c, uint n) { size_t i=get_global_id(0); "
-      "if(i<n) c[i]=a[i]+b[i]; }";
+  const char* source = kernels::add_probe;
   const std::size_t source_size = std::char_traits<char>::length(source);
   cl_program program =
       clCreateProgramWithSource(context, 1, &source, &source_size, &status);

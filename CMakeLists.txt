@@ -10,7 +10,15 @@ include(CTest)
 
 find_package(OpenCL REQUIRED)
 
+# Embed OpenCL C sources in the provider; no runtime source-file dependency.
+set(OPENCL_EP_ADD_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/Generic/CL12/add.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${OPENCL_EP_ADD_SOURCE}")
+file(READ "${OPENCL_EP_ADD_SOURCE}" OPENCL_EP_ADD_KERNEL)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(src/kernels/kernel_sources.h.in
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/kernel_sources.h" @ONLY)
 add_library(opencl_ep_runtime STATIC src/runtime/opencl_runtime.cpp)
+target_include_directories(opencl_ep_runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set_target_properties(opencl_ep_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(opencl_ep_runtime PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
