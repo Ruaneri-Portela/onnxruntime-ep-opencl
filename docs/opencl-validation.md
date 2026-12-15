@@ -79,9 +79,35 @@ Executados com `--seek-seconds 10`, `--no-preview --no-tui`,
 | Unificado | 16 | 246,67 | 256,81 | 252,10 | 262,23 | 3,97 | 1186,6 | 0 |
 | Dividido | 30 | 258,59 | 285,05 | 262,00 | 288,37 | 3,82 | 424,8 | 0 |
 
-O pipeline unificado mediu 16 frames porque o benchmark atinge o fim do
-vídeo a partir do segundo 10. O dividido mediu 30 frames. `ocr_ms` fica nulo
-nos dois casos porque não houve crops (zero detecções).
+O pipeline dividido mediu 30 frames; o unificado mediu 16 porque o
+benchmark atinge o fim do vídeo a partir do segundo 10. Nesses trechos não
+houve detecções (`ocr_ms` nulo).
+
+### Comparação OpenCL x CPU com detecções reais
+
+A partir do segundo 135 o detector encontra contêineres (score máximo
+0,93). Mesma entrada, 15 frames, resultados idênticos (135 detecções e 74
+crops em ambos):
+
+| Provider | YOLO médio (ms) | OCR médio (ms) | e2e médio (ms) | QPS | RSS pico (MB) |
+|---|---:|---:|---:|---:|---:|
+| CPU | 212,19 | 108,61 | 333,26 | 3,00 | 903,6 |
+| OpenCL (staging, correto) | 460,80 | 1875,30 | 2499,45 | 0,40 | 616,8 |
+
+Ou seja: o caminho OpenCL atualmente correto (staging) ainda é **mais
+lento que a CPU** neste Mac. O modo residente, que é o rápido, segue com a
+divergência numérica descrita acima no grafo do YOLO.
+
+### Atribuição do pipeline dividido
+
+Com a aceitação de Split-13, todos os modelos do pipeline dividido são
+100% OpenCL na atribuição:
+
+| Modelo | OpenCL | CPU |
+|---|---:|---:|
+| `best.onnx` (YOLO) | 553 | 0 |
+| `horizontal.onnx` | 867 | 0 |
+| `vertical.onnx` | 867 | 0 |
 
 ## Correção numérica: residente x staging
 

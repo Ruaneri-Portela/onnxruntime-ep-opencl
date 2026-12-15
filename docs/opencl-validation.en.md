@@ -79,10 +79,35 @@ Run with `--seek-seconds 10`, `--no-preview --no-tui`,
 | Unified | 16 | 246.67 | 256.81 | 252.10 | 262.23 | 3.97 | 1186.6 | 0 |
 | Split | 30 | 258.59 | 285.05 | 262.00 | 288.37 | 3.82 | 424.8 | 0 |
 
-The unified pipeline measured 16 frames because the benchmark reaches the
-end of the video starting from second 10. The split pipeline measured 30
-frames. `ocr_ms` is null in both cases because there were no crops (zero
-detections).
+The split pipeline measured 30 frames; the unified one measured 16
+because the benchmark reaches the end of the video starting from second
+10. Those segments had no detections (`ocr_ms` null).
+
+### OpenCL vs CPU with real detections
+
+From second 135 onward the detector finds containers (max score 0.93).
+Same input, 15 frames, identical results (135 detections and 74 crops in
+both):
+
+| Provider | YOLO mean (ms) | OCR mean (ms) | e2e mean (ms) | QPS | Peak RSS (MB) |
+|---|---:|---:|---:|---:|---:|
+| CPU | 212.19 | 108.61 | 333.26 | 3.00 | 903.6 |
+| OpenCL (staged, correct) | 460.80 | 1875.30 | 2499.45 | 0.40 | 616.8 |
+
+The currently correct OpenCL path (staging) is still **slower than the
+CPU** on this Mac. Resident mode, the fast one, still has the numerical
+divergence described above on the YOLO graph.
+
+### Split pipeline assignment
+
+With Split-13 accepted, every model in the split pipeline is 100% OpenCL
+in the static assignment:
+
+| Model | OpenCL | CPU |
+|---|---:|---:|
+| `best.onnx` (YOLO) | 553 | 0 |
+| `horizontal.onnx` | 867 | 0 |
+| `vertical.onnx` | 867 | 0 |
 
 ## Numerical correctness: resident vs staged
 
