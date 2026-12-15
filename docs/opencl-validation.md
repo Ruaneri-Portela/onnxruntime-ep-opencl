@@ -160,10 +160,21 @@ O unificado ainda é mais lento que a CPU. Duas otimizações já aplicadas:
   (CaptureAPI `4f37477`, `OPENCL_EP_CHAIN=1`): médio de 1259 para 924 ms e
   p95 de 2335 para 977 ms, com as mesmas 212 detecções.
 
-O perfil (`OPENCL_EP_PROFILE=1 OPENCL_EP_TRACE_KERNELS=1`) mostra ~12.700
-chamadas de kernel por frame com poucos milissegundos de GPU: o tempo é
-quase todo overhead de lançamento e do número de partições pequenas. Fusão
-mais agressiva e despacho em lote são o próximo alvo.
+O perfil (`OPENCL_EP_PROFILE=1 OPENCL_EP_PROFILE_PRINT=1`, sessão dividido
+unificado com 6 execuções) mostra a origem do custo:
+
+```
+kernels=13895 kernel_device_ms=135.5 submit_host_ms=6.1
+upload_host_ms=209.6 download_host_ms=5535.3
+writes=1089 reads=504 program_host_ms=55.1 kernel_create_host_ms=38.5
+```
+
+São ~500 leituras GPU→CPU por frame, cada uma bloqueante e drenando a fila
+in-order: o tempo de espera das leituras (~920 ms/frame) praticamente iguala
+o tempo total do benchmark, enquanto o trabalho real de GPU é ~23 ms/frame.
+Ou seja, o gargalo é a sincronização em torno de tensores de metadados que
+o ORT precisa na CPU, não a aritmética. Reduzir essas idas e voltas (manter
+shapes no device, ou agrupar cópias) é o próximo alvo.
 
 ## Limitações conhecidas
 

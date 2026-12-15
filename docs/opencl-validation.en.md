@@ -160,11 +160,21 @@ already applied:
   (CaptureAPI `4f37477`, `OPENCL_EP_CHAIN=1`): mean from 1259 to 924 ms
   and p95 from 2335 to 977 ms, with the same 212 detections.
 
-The profile (`OPENCL_EP_PROFILE=1 OPENCL_EP_TRACE_KERNELS=1`) shows about
-12,700 kernel calls per frame with only a few milliseconds of GPU time:
-the cost is almost entirely launch overhead and the number of small
-partitions. More aggressive fusion and batched dispatch are the next
-target.
+The profile (`OPENCL_EP_PROFILE=1 OPENCL_EP_PROFILE_PRINT=1`, unified
+session with 6 executions) shows where the cost comes from:
+
+```
+kernels=13895 kernel_device_ms=135.5 submit_host_ms=6.1
+upload_host_ms=209.6 download_host_ms=5535.3
+writes=1089 reads=504 program_host_ms=55.1 kernel_create_host_ms=38.5
+```
+
+There are about 500 GPU-to-CPU reads per frame, each blocking and draining
+the in-order queue: the read wait time (~920 ms/frame) almost equals the
+whole benchmark time, while real GPU work is ~23 ms/frame. The bottleneck
+is synchronization around metadata tensors that ORT needs on the CPU, not
+arithmetic. Reducing those round trips (keeping shapes on device, or
+batching copies) is the next target.
 
 ## Known limitations
 
