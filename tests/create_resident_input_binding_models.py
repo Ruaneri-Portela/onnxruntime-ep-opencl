@@ -77,6 +77,9 @@ def empty_broadcast_case(name, op, operands, constants=(), out_shape=(0, 1, 2, 2
     nodes = [helper.make_node("Slice", ["x", "empty_starts", "empty_ends", "empty_axes"], ["empty"])]
     nodes += list(extra_nodes)
     nodes.append(helper.make_node(op, operands, [out_name], name=name, **attrs))
+    if out_name == "bool_out":
+        nodes.append(helper.make_node("Cast", [out_name], ["bool_as_int"], to=TensorProto.INT64))
+        out_name = "bool_as_int"
     if out_name != "y":
         nodes.append(helper.make_node("Cast", [out_name], ["y"], to=TensorProto.FLOAT))
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, list(out_shape))
