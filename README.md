@@ -15,6 +15,7 @@ em FP32 e com quantização Q/DQ, na RTX 3050 Laptop e na Iris Xe.
 | Auditar os marcos M0–M7 e repetir o protocolo 20+100 | [Checklist do guia](docs/guide.md) |
 | Entender por que Winograd ainda não foi adotado | [Análise de Winograd](docs/winograd.md) |
 | Estudar os microprogramas GPU independentes | [Arquitetura dos kernels](docs/kernel-architecture.md) · [Fontes](src/kernels/README.md) |
+| Otimizar GPUs AMD legadas (TeraScale/VLIW5) | [Roadmap TeraScale](docs/amd-terascale-legacy.md) |
 
 ## Build no Windows
 
