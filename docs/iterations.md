@@ -40,6 +40,7 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | Winograd F(2×2,3×3) | razão 0,925 | 5 pares na RTX; ~8% mais lento, opt-in |
 | K=4 | 69,47 / 207,57 | Mais barreiras que K=8; K=8 deu 59,71 / 196,37 |
 | K=16/32 na RTX 5090 | 26,4 / 27,2 | K=8 deu 31,9 ms; não adotado pelo defeito de driver do K=16 |
+| K=16 + duplo buffer na 3050 | 83,4 e falha | ~11% mais rápido, mas falhou na repetição; K=8 deu 93,9 |
 | 32 posições × 64 lanes | 140,1 / 244,3 | Mais workgroups, mas pior: 96,0 / 201,2 com 64 posições |
 | Split-K forçado (4) | 133,3 / 259,7 | Pior que sem split: 91,5 / 204,9 |
 | Split-K automático na RTX 5090 | 15,6–18,6 | Sem split: 31,1; S=4 fixo: 23,4–24,4 |
