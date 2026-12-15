@@ -1097,17 +1097,24 @@ static bool dynamic_gemm_enabled() {
 
 static bool dynamic_lstm_node(const Ort::ConstNode& node,
                               std::size_t* input_size) {
+  const auto reject = [&](const char* reason) {
+    if (node.GetOperatorType() == "LSTM" && std::getenv("OPENCL_EP_TRACE"))
+      std::fprintf(stderr, "LSTM capability rejected (%s): %s\n", reason,
+                   node.GetName().c_str());
+    return false;
+  };
   if (node.GetOperatorType() != "LSTM" ||
       (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx"))
-    return false;
+    return reject("operator/domain");
   const auto inputs = node.GetInputs();
   const auto outputs = node.GetOutputs();
   if (inputs.size() < 6 || inputs.size() > 7 || outputs.empty() || !outputs[0])
-    return false;
+    return reject("input/output count");
   for (int i = 0; i < 4; ++i)
-    if (!inputs[static_cast<size_t>(i)]) return false;
+    if (!inputs[static_cast<size_t>(i)]) return reject("required input missing");
   const size_t h = inputs.size() - 2;
-  if (inputs[h] == nullptr || inputs[h + 1] == nullptr) return false;
+  if (inputs[h] == nullptr || inputs[h + 1] == nullptr)
+    return reject("initial state missing");
   const auto tensor = [](const Ort::ConstValueInfo& value) {
     return value.TypeInfo().GetTensorTypeAndShapeInfo();
   };
@@ -1118,35 +1125,38 @@ static bool dynamic_lstm_node(const Ort::ConstNode& node,
   const auto b = tensor(inputs[3]);
   if (x.GetElementType() != fp || w.GetElementType() != fp ||
       r.GetElementType() != fp || b.GetElementType() != fp)
-    return false;
+    return reject("input element type");
   const auto xs = x.GetShape();
   const auto ws = w.GetShape();
   const auto rs = r.GetShape();
   const auto bs = b.GetShape();
   if (xs.size() != 3 || ws.size() != 3 || rs.size() != 3 || bs.size() != 2)
-    return false;
+    return reject("input rank");
   if (ws[0] != 2 || ws[1] != 1024 || rs[0] != 2 || rs[1] != 1024 ||
       rs[2] != 256 || bs[0] != 2 || bs[1] != 2048)
-    return false;
+    return reject("weight/bias dimensions");
   if ((xs[0] > 0 && xs[0] != 26) || (xs[2] > 0 && xs[2] != ws[2]) ||
       (ws[2] != 256 && ws[2] != 512))
-    return false;
+    return reject("sequence/input dimensions");
   const auto hs = tensor(inputs[h]).GetShape();
   const auto cs = tensor(inputs[h + 1]).GetShape();
-  if (hs.size() != 3 || cs.size() != 3 || hs[0] != 2 || cs[0] != 2 ||
-      hs[2] != 256 || cs[2] != 256 ||
-      (hs[1] > 0 && cs[1] > 0 && hs[1] != cs[1]))
-    return false;
+  if (hs.size() != 3 || cs.size() != 3 ||
+      (hs[0] > 0 && hs[0] != 2) || (cs[0] > 0 && cs[0] != 2) ||
+      (hs[2] > 0 && hs[2] != 256) || (cs[2] > 0 && cs[2] != 256) ||
+      (hs[1] > 0 && cs[1] > 0 && hs[1] != cs[1])) {
+    return reject("initial state dimensions");
+  }
   if (opencl_ep::attribute(node, "direction", std::string{}) != "bidirectional" ||
       opencl_ep::attribute(node, "hidden_size", int64_t{0}) != 256 ||
       opencl_ep::attribute(node, "layout", int64_t{0}) != 0 ||
       opencl_ep::attribute(node, "input_forget", int64_t{0}) != 0)
-    return false;
+    return reject("unsupported attributes");
   for (const auto& a : node.GetAttributes())
-    if (a.GetName() == "clip" || a.GetName() == "activations") return false;
+    if (a.GetName() == "clip" || a.GetName() == "activations")
+      return reject("clip/activation attributes");
   for (size_t j = 1; j < outputs.size(); ++j)
     if (outputs[j] != nullptr && !outputs[j].GetConsumers().empty())
-      return false;
+      return reject("secondary output has consumers");
   *input_size = static_cast<std::size_t>(ws[2]);
   return true;
 }
@@ -1320,7 +1330,31 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
     }
     try {
       Ort::KernelContext context(raw_context);
-      if (self->extra.global) {
+      if (self->extra.global || self->extra.dynamic_shape_copy ||
+          self->extra.dynamic_float_unary ||
+          self->extra.dynamic_bool_unary ||
+          self->extra.dynamic_float_binary ||
+          self->extra.dynamic_integral_binary ||
+          self->extra.dynamic_bool_binary ||
+          self->extra.dynamic_compare ||
+          self->extra.dynamic_shape_concat ||
+          self->extra.dynamic_single_concat ||
+          self->extra.dynamic_cast_i64_float ||
+          self->extra.dynamic_shape_transpose ||
+          self->extra.dynamic_argmax || self->extra.dynamic_softmax ||
+           self->extra.dynamic_gather || self->extra.dynamic_where ||
+           self->extra.dynamic_onehot || self->extra.dynamic_slice ||
+          self->extra.dynamic_split || self->extra.dynamic_shape_metadata ||
+          self->extra.dynamic_constant_of_shape || self->extra.dynamic_reduce ||
+          self->extra.dynamic_clip || self->extra.dynamic_integral_clip ||
+          self->extra.dynamic_reshape || self->extra.dynamic_expand ||
+           self->extra.dynamic_tile || self->extra.dynamic_maxpool ||
+           self->extra.dynamic_gather_nd ||
+           self->extra.dynamic_global_average_pool || self->extra.dynamic_size ||
+           self->extra.dynamic_cumsum || self->extra.dynamic_range ||
+           self->extra.dynamic_nonzero || self->extra.dynamic_pad ||
+            self->extra.dynamic_scatter_nd || self->extra.dynamic_roi_align ||
+            self->extra.dynamic_resize_linear || self->extra.dynamic_nms) {
         self->extra.run(self->device, context);
         return nullptr;
       }
@@ -1636,11 +1670,21 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
       }
       if (self->dynamic_lstm) {
         const auto x = context.GetInput(self->lstm_slots[0]);
+        const auto h0 = context.GetInput(self->lstm_slots[4]);
+        const auto c0 = context.GetInput(self->lstm_slots[5]);
         const auto info = x.GetTensorTypeAndShapeInfo();
         const auto shape = info.GetShape();
+        const auto h_shape = h0.GetTensorTypeAndShapeInfo().GetShape();
+        const auto c_shape = c0.GetTensorTypeAndShapeInfo().GetShape();
         if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
             shape.size() != 3 || shape[0] != 26 || shape[1] <= 0 ||
-            static_cast<std::size_t>(shape[2]) != self->lstm_input_size)
+            static_cast<std::size_t>(shape[2]) != self->lstm_input_size ||
+            h0.GetTensorTypeAndShapeInfo().GetElementType() !=
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            c0.GetTensorTypeAndShapeInfo().GetElementType() !=
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            h_shape != std::vector<int64_t>{2, shape[1], 256} ||
+            c_shape != std::vector<int64_t>{2, shape[1], 256})
           return status(self->api, ORT_INVALID_ARGUMENT,
                         "OpenCL dynamic LSTM input mismatch");
         const std::string key = "lstm" + std::to_string(shape[1]);
@@ -2000,6 +2044,7 @@ class OpenClEp final : public OrtEp {
  public:
   OpenClEp(OpenClFactory& factory, opencl_ep::DeviceInfo device,
            const OrtApi& api);
+  ~OpenClEp();
   static const char* ORT_API_CALL get_name(const OrtEp*) noexcept {
     return kEpName;
   }
@@ -2010,11 +2055,16 @@ class OpenClEp final : public OrtEp {
       OrtNodeComputeInfo**, OrtNode**) noexcept;
   static void ORT_API_CALL release_compute_infos(
       OrtEp*, OrtNodeComputeInfo**, size_t) noexcept;
+  static OrtStatus* ORT_API_CALL get_kernel_registry(
+      OrtEp*, const OrtKernelRegistry**) noexcept;
+  static OrtStatus* ORT_API_CALL create_if_kernel(
+      void*, const OrtKernelInfo*, OrtKernelImpl**) noexcept;
 
  private:
   OpenClFactory& factory_;
   opencl_ep::DeviceInfo device_;
   const OrtApi& api_;
+  OrtKernelRegistry* kernel_registry_{};
 };
 
 class OpenClFactory final : public OrtEpFactory {
@@ -2100,6 +2150,80 @@ OpenClEp::OpenClEp(OpenClFactory& factory, opencl_ep::DeviceInfo device,
   GetCapability = get_capability;
   Compile = compile;
   ReleaseNodeComputeInfos = release_compute_infos;
+  // Register If through ORT's kernel registry. ORT orchestrates the branch
+  // subgraphs (their nodes are partitioned to this EP as usual) while the
+  // kernel itself belongs to the EP, so control flow does not fall back to CPU.
+  OrtKernelRegistry* registry = nullptr;
+  Ort::ThrowOnError(factory_.ep_api_.CreateKernelRegistry(&registry));
+  kernel_registry_ = registry;
+  const auto release_registry = [this](OrtKernelRegistry* value) {
+    if (value != nullptr) factory_.ep_api_.ReleaseKernelRegistry(value);
+  };
+  const auto release_builder = [this](OrtKernelDefBuilder* value) {
+    if (value != nullptr) factory_.ep_api_.ReleaseKernelDefBuilder(value);
+  };
+  const auto release_kernel_def = [this](OrtKernelDef* value) {
+    if (value != nullptr) factory_.ep_api_.ReleaseKernelDef(value);
+  };
+  std::unique_ptr<OrtKernelRegistry, decltype(release_registry)>
+      registry_guard(registry, release_registry);
+  OrtKernelDefBuilder* builder = nullptr;
+  Ort::ThrowOnError(factory_.ep_api_.CreateKernelDefBuilder(&builder));
+  std::unique_ptr<OrtKernelDefBuilder, decltype(release_builder)>
+      builder_guard(builder, release_builder);
+  Ort::ThrowOnError(
+      factory_.ep_api_.KernelDefBuilder_SetOperatorType(builder, "If"));
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_SetDomain(builder, ""));
+  Ort::ThrowOnError(
+      factory_.ep_api_.KernelDefBuilder_SetSinceVersion(builder, 16, 18));
+  Ort::ThrowOnError(
+      factory_.ep_api_.KernelDefBuilder_SetExecutionProvider(builder, kEpName));
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_SetInputMemType(
+      builder, 0, OrtMemTypeCPUInput));
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_SetOutputMemType(
+      builder, 0, OrtMemTypeDefault));
+  const OrtDataType* bool_type = nullptr;
+  const OrtDataType* float_type = nullptr;
+  Ort::ThrowOnError(factory_.ep_api_.GetTensorDataType(
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &bool_type));
+  Ort::ThrowOnError(factory_.ep_api_.GetTensorDataType(
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &float_type));
+  const OrtDataType* bool_types[] = {bool_type};
+  const OrtDataType* float_types[] = {float_type};
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_AddTypeConstraint(
+      builder, "B", bool_types, 1));
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_AddTypeConstraint(
+      builder, "V", float_types, 1));
+  OrtKernelDef* kernel_def = nullptr;
+  Ort::ThrowOnError(factory_.ep_api_.KernelDefBuilder_Build(builder, &kernel_def));
+  std::unique_ptr<OrtKernelDef, decltype(release_kernel_def)>
+      kernel_def_guard(kernel_def, release_kernel_def);
+  Ort::ThrowOnError(factory_.ep_api_.KernelRegistry_AddKernel(
+      registry, kernel_def, create_if_kernel, this));
+  registry_guard.release();
+  GetKernelRegistry = get_kernel_registry;
+}
+
+OpenClEp::~OpenClEp() {
+  if (kernel_registry_ != nullptr)
+    factory_.ep_api_.ReleaseKernelRegistry(kernel_registry_);
+}
+
+OrtStatus* ORT_API_CALL OpenClEp::get_kernel_registry(
+    OrtEp* base, const OrtKernelRegistry** kernel_registry) noexcept {
+  auto& ep = *static_cast<OpenClEp*>(base);
+  if (std::getenv("OPENCL_EP_TRACE"))
+    std::fprintf(stderr, "OpenCL EP: GetKernelRegistry called\n");
+  *kernel_registry = ep.kernel_registry_;
+  return nullptr;
+}
+
+OrtStatus* ORT_API_CALL OpenClEp::create_if_kernel(
+    void* state, const OrtKernelInfo* info, OrtKernelImpl** kernel_out) noexcept {
+  auto& ep = *static_cast<OpenClEp*>(state);
+  if (std::getenv("OPENCL_EP_TRACE"))
+    std::fprintf(stderr, "OpenCL EP: CreateIfKernel called\n");
+  return ep.factory_.ep_api_.CreateIfKernel(info, kernel_out);
 }
 
 OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
@@ -2693,7 +2817,39 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
                          ew_output_shape) ||
           concat_node(node, concat_axis, concat_inputs, concat_axis_lengths,
                       concat_output) ||
-          is_pool || (ep.device_.resident && opencl_ep::make_resident_op(node).global) ||
+           is_pool || (ep.device_.resident &&
+                       [&] {
+                         const auto plan = opencl_ep::make_resident_op(node);
+                         return plan.global != 0 || plan.dynamic_shape_copy ||
+                                plan.dynamic_float_unary ||
+                                plan.dynamic_bool_unary ||
+                                plan.dynamic_float_binary ||
+                                plan.dynamic_integral_binary ||
+                                plan.dynamic_bool_binary ||
+                                plan.dynamic_compare ||
+                                plan.dynamic_shape_concat ||
+                                plan.dynamic_single_concat ||
+                                plan.dynamic_cast_i64_float ||
+                                plan.dynamic_shape_transpose ||
+                                plan.dynamic_argmax || plan.dynamic_softmax ||
+                                plan.dynamic_gather || plan.dynamic_where ||
+                                plan.dynamic_onehot || plan.dynamic_slice ||
+                                plan.dynamic_split ||
+                                plan.dynamic_shape_metadata ||
+                                plan.dynamic_constant_of_shape ||
+                                plan.dynamic_reduce || plan.dynamic_clip ||
+                                plan.dynamic_integral_clip ||
+                                plan.dynamic_reshape || plan.dynamic_expand ||
+                                plan.dynamic_tile || plan.dynamic_maxpool ||
+                                plan.dynamic_gather_nd ||
+                                plan.dynamic_global_average_pool ||
+                                plan.dynamic_size || plan.dynamic_cumsum ||
+                                plan.dynamic_range || plan.dynamic_nonzero ||
+                                plan.dynamic_pad || plan.dynamic_scatter_nd ||
+                                plan.dynamic_roi_align ||
+                                plan.dynamic_resize_linear ||
+                                plan.dynamic_nms;
+                       }()) ||
           (ep.device_.resident && dynamic_gemm_enabled() && dynamic_gemm_node(node) &&
            opencl_ep::make_resident_op(node).global == 0) ||
           (ep.device_.resident && dynamic_gemm_enabled() &&
@@ -2713,9 +2869,27 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
              return dynamic_lstm_node(node, &size) &&
                     opencl_ep::make_resident_op(node).global == 0;
            }());
-      if (!supported && std::getenv("OPENCL_EP_TRACE"))
-        std::fprintf(stderr, "Rejected %s %s\n", node.GetOperatorType().c_str(), node.GetName().c_str());
-      if (supported) {
+      if (!supported) {
+        // Nodes with a registered kernel in this EP's kernel registry (e.g.
+        // If, whose subgraph orchestration ORT provides) run as single nodes.
+        const OrtKernelDef* kernel_def = nullptr;
+        OrtStatus* lookup =
+            ep.factory_.ep_api_.EpGraphSupportInfo_LookUpKernel(
+                support_info, static_cast<const OrtNode*>(node), &kernel_def);
+        if (lookup != nullptr) return lookup;
+        if (kernel_def != nullptr) {
+          OrtStatus* result = ep.factory_.ep_api_.EpGraphSupportInfo_AddSingleNode(
+              support_info, static_cast<const OrtNode*>(node));
+          if (result != nullptr) return result;
+          continue;
+        }
+        if (std::getenv("OPENCL_EP_TRACE"))
+          std::fprintf(stderr, "Rejected %s v%d resident=%d %s\n",
+                       node.GetOperatorType().c_str(), node.GetSinceVersion(),
+                       ep.device_.resident ? 1 : 0, node.GetName().c_str());
+        continue;
+      }
+      {
         const OrtNode* nodes_to_fuse[] = {
             static_cast<const OrtNode*>(node)};
         OrtStatus* result = ep.factory_.ep_api_.EpGraphSupportInfo_AddNodesToFuse(
@@ -2797,7 +2971,28 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
       if (ep.device_.resident && (nodes.size()==1 || qdq)) {
         auto plan = opencl_ep::make_resident_op(
             nodes[qdq && nodes[1].GetOperatorType()=="QuantizeLinear" ? 1 : 0], qdq);
-        if (plan.global) {
+        if (plan.global || plan.dynamic_shape_copy ||
+            plan.dynamic_float_unary || plan.dynamic_float_binary ||
+            plan.dynamic_integral_binary ||
+            plan.dynamic_bool_unary ||
+            plan.dynamic_bool_binary ||
+            plan.dynamic_compare ||
+            plan.dynamic_shape_concat || plan.dynamic_cast_i64_float ||
+            plan.dynamic_single_concat ||
+            plan.dynamic_shape_transpose || plan.dynamic_argmax ||
+            plan.dynamic_softmax || plan.dynamic_gather ||
+            plan.dynamic_where || plan.dynamic_onehot ||
+            plan.dynamic_slice || plan.dynamic_split ||
+            plan.dynamic_shape_metadata ||
+            plan.dynamic_constant_of_shape || plan.dynamic_reduce ||
+            plan.dynamic_clip || plan.dynamic_integral_clip ||
+            plan.dynamic_reshape || plan.dynamic_expand || plan.dynamic_tile ||
+            plan.dynamic_maxpool || plan.dynamic_gather_nd ||
+            plan.dynamic_global_average_pool || plan.dynamic_size ||
+            plan.dynamic_cumsum || plan.dynamic_range ||
+            plan.dynamic_nonzero || plan.dynamic_pad ||
+            plan.dynamic_scatter_nd || plan.dynamic_roi_align ||
+            plan.dynamic_resize_linear || plan.dynamic_nms) {
           auto info = std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
           info->extra = std::move(plan);
           infos[i] = info.release();

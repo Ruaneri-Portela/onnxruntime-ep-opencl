@@ -160,6 +160,25 @@ struct CachedDeviceRuntime {
     return handle;
   }
 
+  // Resolve ORT's tensor storage without ever treating a host pointer as a
+  // cl_mem. Callers stage data when `staged` is true and copy results back only
+  // for staged outputs.
+  cl_mem tensor_buffer_or_stage(const DeviceInfo& device, const void* data,
+                                std::size_t bytes, cl_int* status,
+                                bool* staged) {
+    if (staged == nullptr) {
+      *status = CL_INVALID_VALUE;
+      return nullptr;
+    }
+    *staged = false;
+    if (!device.resident) return acquire_buffer(bytes, status);
+    const auto handle = static_cast<cl_mem>(const_cast<void*>(data));
+    const auto found = resident_sizes.find(handle);
+    if (found != resident_sizes.end() && found->second >= bytes) return handle;
+    *staged = true;
+    return acquire_buffer(bytes, status);
+  }
+
   cl_mem acquire_buffer(std::size_t bytes, cl_int* status) {
     if (!bytes || bytes > max_allocation) {
       *status = CL_INVALID_BUFFER_SIZE;
@@ -768,8 +787,8 @@ void dispatch_resident(const DeviceInfo& device, const std::string& source,
   const bool trace =
       trace_setting != nullptr && std::string(trace_setting) == "1";
   if (!error) error = profiled_kernel(runtime, kernel, 1, nullptr, &global,
-                                     local ? &local : nullptr, 0, nullptr,
-                                     trace ? &kernel_event : nullptr);
+                                      local ? &local : nullptr, 0, nullptr,
+                                      trace ? &kernel_event : nullptr);
   if (kernel_event != nullptr) {
     if (clWaitForEvents(1, &kernel_event) == CL_SUCCESS) {
       cl_ulong private_bytes = 0;
@@ -1047,10 +1066,21 @@ void execute_silu(const DeviceInfo& device, const float* input, float* output,
   cl_int status = CL_SUCCESS;
   cl_kernel kernel = runtime.kernel_for(program, source, "silu", &status);
   const std::size_t bytes = element_count * sizeof(float);
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
-  cl_mem output_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  bool input_staged = false;
+  bool output_staged = false;
+  const auto buffer_for = [&](const void* data, bool& staged) {
+    if (status != CL_SUCCESS) return static_cast<cl_mem>(nullptr);
+    if (!device.resident)
+      return runtime.tensor_buffer(device, data, bytes, &status);
+    const auto handle = static_cast<cl_mem>(const_cast<void*>(data));
+    const auto found = runtime.resident_sizes.find(handle);
+    if (found != runtime.resident_sizes.end() && found->second >= bytes)
+      return handle;
+    staged = true;
+    return runtime.acquire_buffer(bytes, &status);
+  };
+  cl_mem input_buffer = buffer_for(input, input_staged);
+  cl_mem output_buffer = buffer_for(output, output_staged);
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
       clFinish(runtime.queue);
@@ -1072,7 +1102,7 @@ void execute_silu(const DeviceInfo& device, const float* input, float* output,
   if (status == CL_SUCCESS) {
     status = clSetKernelArg(kernel, 2, sizeof(count), &count);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   bytes, input, 0, nullptr, nullptr);
   }
@@ -1081,7 +1111,7 @@ void execute_silu(const DeviceInfo& device, const float* input, float* output,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
                                     nullptr, 0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
                                  bytes, output, 0, nullptr, nullptr);
   }
@@ -1172,6 +1202,9 @@ void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
   cl_mem a = nullptr;
   cl_mem b = nullptr;
   cl_mem c = nullptr;
+  bool a_staged = false;
+  bool b_staged = false;
+  bool c_staged = false;
   const std::size_t lhs_bytes = lhs_count * sizeof(float);
   const std::size_t rhs_bytes = rhs_count * sizeof(float);
   const std::size_t output_bytes = output_count * sizeof(float);
@@ -1189,7 +1222,8 @@ void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
     kernel = runtime.kernel_for(program, source, "elt", &status);
   // In resident mode ORT may hand host tensors to the kernel at graph
   // boundaries; stage them into pooled buffers that cleanup() recycles.
-  const auto load = [&](const float* data, std::size_t bytes, cl_mem* target) {
+  const auto load = [&](const float* data, std::size_t bytes, cl_mem* target,
+                        bool* staged) {
     if (!device.resident) {
       *target = runtime.acquire_buffer(bytes, &status);
       return;
@@ -1201,14 +1235,15 @@ void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
       *target = handle;
       return;
     }
+    *staged = true;
     *target = runtime.acquire_buffer(bytes, &status);
     if (status == CL_SUCCESS)
       status = clEnqueueWriteBuffer(runtime.queue, *target, CL_TRUE, 0, bytes,
                                     data, 0, nullptr, nullptr);
   };
-  if (status == CL_SUCCESS) load(lhs, lhs_bytes, &a);
-  if (status == CL_SUCCESS) load(rhs, rhs_bytes, &b);
-  if (status == CL_SUCCESS) load(output, output_bytes, &c);
+  if (status == CL_SUCCESS) load(lhs, lhs_bytes, &a, &a_staged);
+  if (status == CL_SUCCESS) load(rhs, rhs_bytes, &b, &b_staged);
+  if (status == CL_SUCCESS) load(output, output_bytes, &c, &c_staged);
   if (status != CL_SUCCESS || !kernel || !a || !b || !c) {
     cleanup();
     throw std::runtime_error("OpenCL Add: program or buffer creation failed");
@@ -1220,11 +1255,14 @@ void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
   if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 3, sizeof(count), &count);
   const cl_uint op_code = static_cast<cl_uint>(op);
   if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(op_code), &op_code);
-  if (status == CL_SUCCESS) status = profiled_write(runtime, a, CL_TRUE, 0, lhs_bytes, lhs, 0, nullptr, nullptr);
-  if (status == CL_SUCCESS) status = profiled_write(runtime, b, CL_TRUE, 0, rhs_bytes, rhs, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS && (!device.resident || a_staged))
+    status = profiled_write(runtime, a, CL_TRUE, 0, lhs_bytes, lhs, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS && (!device.resident || b_staged))
+    status = profiled_write(runtime, b, CL_TRUE, 0, rhs_bytes, rhs, 0, nullptr, nullptr);
   const std::size_t global = output_count;
   if (status == CL_SUCCESS) status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr);
-  if (status == CL_SUCCESS) status = profiled_read(runtime, c, CL_TRUE, 0, output_bytes, output, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS && (!device.resident || c_staged))
+    status = profiled_read(runtime, c, CL_TRUE, 0, output_bytes, output, 0, nullptr, nullptr);
   cleanup();
   if (status != CL_SUCCESS) {
     throw std::runtime_error("OpenCL Add: enqueue or synchronization failed");
@@ -1288,7 +1326,9 @@ void execute_concat(const DeviceInfo& device,
   cl_kernel kernel = nullptr;
   std::vector<cl_mem> buffers(inputs.size(), nullptr);
   std::vector<std::size_t> buffer_bytes(inputs.size(), 0);
+  std::vector<bool> input_staged(inputs.size(), false);
   cl_mem output_buffer = nullptr;
+  bool output_staged = false;
   const std::size_t output_bytes = output_count * sizeof(float);
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
@@ -1313,8 +1353,21 @@ void execute_concat(const DeviceInfo& device,
     const std::size_t element_count = outer_size * axis_lengths[i] * inner_size;
     const std::size_t bytes = element_count * sizeof(float);
     buffer_bytes[i] = bytes;
-    buffers[i] = runtime.tensor_buffer(device, inputs[i], bytes, &status);
-    if (status == CL_SUCCESS) {
+    if (device.resident) {
+      const auto handle = reinterpret_cast<cl_mem>(
+          const_cast<float*>(inputs[i]));
+      const auto found = runtime.resident_sizes.find(handle);
+      if (found != runtime.resident_sizes.end() && found->second >= bytes) {
+        buffers[i] = handle;
+      } else {
+        input_staged[i] = true;
+        buffers[i] = runtime.acquire_buffer(bytes, &status);
+      }
+    } else {
+      buffers[i] = runtime.tensor_buffer(device, inputs[i], bytes, &status);
+    }
+    if (status == CL_SUCCESS &&
+        (!device.resident || input_staged[i])) {
       status = profiled_write(runtime, buffers[i], CL_TRUE, 0, bytes,
                                     inputs[i], 0, nullptr, nullptr);
     }
@@ -1325,7 +1378,20 @@ void execute_concat(const DeviceInfo& device,
     }
   }
   if (status == CL_SUCCESS) {
-    output_buffer = runtime.tensor_buffer(device, output, output_bytes, &status);
+    if (device.resident) {
+      const auto handle = reinterpret_cast<cl_mem>(output);
+      const auto found = runtime.resident_sizes.find(handle);
+      if (found != runtime.resident_sizes.end() &&
+          found->second >= output_bytes) {
+        output_buffer = handle;
+      } else {
+        output_staged = true;
+        output_buffer = runtime.acquire_buffer(output_bytes, &status);
+      }
+    } else {
+      output_buffer =
+          runtime.tensor_buffer(device, output, output_bytes, &status);
+    }
   }
   if (status == CL_SUCCESS) {
     status = clSetKernelArg(kernel, static_cast<cl_uint>(arg_index),
@@ -1342,9 +1408,9 @@ void execute_concat(const DeviceInfo& device,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr,
                                     0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0, output_bytes,
-                                 output, 0, nullptr, nullptr);
+                                  output, 0, nullptr, nullptr);
   }
   cleanup();
   if (status != CL_SUCCESS) {
@@ -1439,15 +1505,40 @@ void execute_split(const DeviceInfo& device, const float* input,
   cl_int status = CL_SUCCESS;
   cl_kernel kernel = runtime.kernel_for(program, kernel_source, "split", &status);
   const std::size_t input_bytes = input_count * sizeof(float);
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
-                           : nullptr;
+  bool input_staged = false;
+  cl_mem input_buffer = nullptr;
+  if (status == CL_SUCCESS && device.resident) {
+    const auto handle = reinterpret_cast<cl_mem>(const_cast<float*>(input));
+    const auto found = runtime.resident_sizes.find(handle);
+    if (found != runtime.resident_sizes.end() && found->second >= input_bytes)
+      input_buffer = handle;
+    else {
+      input_staged = true;
+      input_buffer = runtime.acquire_buffer(input_bytes, &status);
+    }
+  } else if (status == CL_SUCCESS) {
+    input_buffer = runtime.tensor_buffer(device, input, input_bytes, &status);
+  }
   std::vector<cl_mem> output_buffers(outputs.size(), nullptr);
   std::vector<std::size_t> output_bytes(outputs.size());
+  std::vector<bool> output_staged(outputs.size(), false);
   for (std::size_t i = 0; i < outputs.size() && status == CL_SUCCESS; ++i) {
     output_bytes[i] = output_counts[i] * sizeof(float);
-    output_buffers[i] =
-        runtime.tensor_buffer(device, outputs[i], output_bytes[i], &status);
+    if (device.resident) {
+      const auto handle = reinterpret_cast<cl_mem>(outputs[i]);
+      const auto found = runtime.resident_sizes.find(handle);
+      if (found != runtime.resident_sizes.end() &&
+          found->second >= output_bytes[i]) {
+        output_buffers[i] = handle;
+      } else {
+        output_staged[i] = true;
+        output_buffers[i] =
+            runtime.acquire_buffer(output_bytes[i], &status);
+      }
+    } else {
+      output_buffers[i] =
+          runtime.tensor_buffer(device, outputs[i], output_bytes[i], &status);
+    }
   }
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
@@ -1479,7 +1570,7 @@ void execute_split(const DeviceInfo& device, const float* input,
     status = clSetKernelArg(kernel, argument, sizeof(global_count),
                             &global_count);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   input_bytes, input, 0, nullptr, nullptr);
   }
@@ -1490,6 +1581,7 @@ void execute_split(const DeviceInfo& device, const float* input,
   }
   for (std::size_t i = 0; i < output_buffers.size() && status == CL_SUCCESS;
        ++i) {
+    if (device.resident && !output_staged[i]) continue;
     status = profiled_read(runtime, output_buffers[i], CL_TRUE, 0,
                                  output_bytes[i], outputs[i], 0, nullptr,
                                  nullptr);
@@ -1585,6 +1677,8 @@ void execute_pool2d(const DeviceInfo& device, const float* input, float* output,
   cl_kernel kernel = nullptr;
   cl_mem input_buffer = nullptr;
   cl_mem output_buffer = nullptr;
+  bool input_staged = false;
+  bool output_staged = false;
   const std::size_t input_bytes = input_count * sizeof(float);
   const std::size_t output_bytes = output_count * sizeof(float);
   const auto cleanup = [&] {
@@ -1599,10 +1693,12 @@ void execute_pool2d(const DeviceInfo& device, const float* input, float* output,
   if (status == CL_SUCCESS)
     kernel = runtime.kernel_for(program, source, "pool2d", &status);
   if (status == CL_SUCCESS) {
-    input_buffer = runtime.tensor_buffer(device, input, input_bytes, &status);
+    input_buffer = runtime.tensor_buffer_or_stage(
+        device, input, input_bytes, &status, &input_staged);
   }
   if (status == CL_SUCCESS) {
-    output_buffer = runtime.tensor_buffer(device, output, output_bytes, &status);
+    output_buffer = runtime.tensor_buffer_or_stage(
+        device, output, output_bytes, &status, &output_staged);
   }
   if (status != CL_SUCCESS || !kernel || !input_buffer ||
       !output_buffer) {
@@ -1617,7 +1713,7 @@ void execute_pool2d(const DeviceInfo& device, const float* input, float* output,
   if (status == CL_SUCCESS) {
     status = clSetKernelArg(kernel, 2, sizeof(total), &total);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   input_bytes, input, 0,
                                   nullptr, nullptr);
@@ -1627,9 +1723,9 @@ void execute_pool2d(const DeviceInfo& device, const float* input, float* output,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global, nullptr,
                                     0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS) {
+  if (status == CL_SUCCESS && (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
-                                 output_bytes, output, 0,
+                                  output_bytes, output, 0,
                                  nullptr, nullptr);
   }
   cleanup();
@@ -1693,12 +1789,16 @@ void execute_resize_nearest_2d(const DeviceInfo& device, const float* input,
       runtime.kernel_for(program, kernel_source, "resize_nearest", &status);
   const std::size_t input_bytes = input_count * sizeof(float);
   const std::size_t output_bytes = output_count * sizeof(float);
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
-                           : nullptr;
-  cl_mem output_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, output_bytes, &status)
-                           : nullptr;
+  bool input_staged = false;
+  bool output_staged = false;
+  cl_mem input_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, input, input_bytes, &status,
+                                       &input_staged)
+      : nullptr;
+  cl_mem output_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, output, output_bytes, &status,
+                                       &output_staged)
+      : nullptr;
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
       clFinish(runtime.queue);
@@ -1718,7 +1818,8 @@ void execute_resize_nearest_2d(const DeviceInfo& device, const float* input,
   if (status == CL_SUCCESS && input_buffer && output_buffer) {
     status = clSetKernelArg(kernel, 2, sizeof(total), &total);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   input_bytes, input, 0, nullptr, nullptr);
   }
@@ -1727,9 +1828,10 @@ void execute_resize_nearest_2d(const DeviceInfo& device, const float* input,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
                                     nullptr, 0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
-                                 output_bytes, output, 0, nullptr, nullptr);
+                                  output_bytes, output, 0, nullptr, nullptr);
   }
   cleanup();
   if (status != CL_SUCCESS) {
@@ -1788,10 +1890,16 @@ void execute_softmax(const DeviceInfo& device, const float* input,
   cl_kernel kernel =
       runtime.kernel_for(program, source.str(), "softmax", &status);
   const std::size_t bytes = element_count * sizeof(float);
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
-  cl_mem output_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  bool input_staged = false;
+  bool output_staged = false;
+  cl_mem input_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, input, bytes, &status,
+                                       &input_staged)
+      : nullptr;
+  cl_mem output_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, output, bytes, &status,
+                                       &output_staged)
+      : nullptr;
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
       clFinish(runtime.queue);
@@ -1811,7 +1919,8 @@ void execute_softmax(const DeviceInfo& device, const float* input,
   if (status == CL_SUCCESS && input_buffer && output_buffer) {
     status = clSetKernelArg(kernel, 2, sizeof(group_count), &group_count);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   bytes, input, 0, nullptr, nullptr);
   }
@@ -1820,9 +1929,10 @@ void execute_softmax(const DeviceInfo& device, const float* input,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
                                     nullptr, 0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
-                                 bytes, output, 0, nullptr, nullptr);
+                                  bytes, output, 0, nullptr, nullptr);
   }
   cleanup();
   if (status != CL_SUCCESS) {
@@ -1847,10 +1957,16 @@ void execute_copy(const DeviceInfo& device, const float* input, float* output,
   cl_int status = CL_SUCCESS;
   cl_kernel kernel = runtime.kernel_for(program, source, "copy_tensor", &status);
   const std::size_t bytes = element_count * sizeof(float);
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, bytes, &status) : nullptr;
-  cl_mem output_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, bytes, &status) : nullptr;
+  bool input_staged = false;
+  bool output_staged = false;
+  cl_mem input_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, input, bytes, &status,
+                                       &input_staged)
+      : nullptr;
+  cl_mem output_buffer = status == CL_SUCCESS
+      ? runtime.tensor_buffer_or_stage(device, output, bytes, &status,
+                                       &output_staged)
+      : nullptr;
   const auto cleanup = [&] {
     if (runtime.async_uploads && status != CL_SUCCESS) {
       clFinish(runtime.queue);
@@ -1870,7 +1986,8 @@ void execute_copy(const DeviceInfo& device, const float* input, float* output,
   if (status == CL_SUCCESS && input_buffer && output_buffer) {
     status = clSetKernelArg(kernel, 2, sizeof(count), &count);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || input_staged)) {
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   bytes, input, 0, nullptr, nullptr);
   }
@@ -1879,9 +1996,10 @@ void execute_copy(const DeviceInfo& device, const float* input, float* output,
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,
                                     nullptr, 0, nullptr, nullptr);
   }
-  if (status == CL_SUCCESS && input_buffer && output_buffer) {
+  if (status == CL_SUCCESS && input_buffer && output_buffer &&
+      (!device.resident || output_staged)) {
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
-                                 bytes, output, 0, nullptr, nullptr);
+                                  bytes, output, 0, nullptr, nullptr);
   }
   cleanup();
   if (status != CL_SUCCESS) {
@@ -2789,29 +2907,48 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     zero_bias.assign(output_channels, 0.0F);
     bias = zero_bias.data();
   }
-  cl_mem input_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, input, input_bytes, &status)
-                           : nullptr;
+  bool input_staged = false;
+  bool weight_staged = false;
+  bool bias_staged = false;
+  bool output_staged = false;
+  const auto conv_tensor_buffer = [&](const void* data, std::size_t bytes,
+                                      bool& staged) -> cl_mem {
+    if (status != CL_SUCCESS) return nullptr;
+    if (!device.resident)
+      return runtime.tensor_buffer(device, data, bytes, &status);
+    const auto handle = static_cast<cl_mem>(const_cast<void*>(data));
+    const auto found = runtime.resident_sizes.find(handle);
+    if (found != runtime.resident_sizes.end() && found->second >= bytes)
+      return handle;
+    // ORT may provide host-owned tensors at partition boundaries. They are
+    // not cl_mem handles; stage them instead of passing their address to CL.
+    staged = true;
+    return runtime.acquire_buffer(bytes, &status);
+  };
+  cl_mem input_buffer = conv_tensor_buffer(input, input_bytes, input_staged);
   bool weight_persistent = device.resident;
   bool weight_recyclable = false;
   cl_mem weight_buffer =
       status == CL_SUCCESS
-          ? device.resident ? runtime.tensor_buffer(device, weights, weight_bytes, &status)
+          ? device.resident ? conv_tensor_buffer(weights, weight_bytes, weight_staged)
           : runtime.constant_buffer(weights, weight_bytes, &status,
                                     &weight_persistent, &weight_recyclable)
           : nullptr;
+  if (weight_staged) weight_persistent = false;
   const bool borrowed_bias = device.resident && zero_bias.empty();
   bool bias_persistent = borrowed_bias;
   bool bias_recyclable = false;
   cl_mem bias_buffer =
       status == CL_SUCCESS
-          ? borrowed_bias ? runtime.tensor_buffer(device, bias, bias_bytes, &status)
+          ? borrowed_bias ? conv_tensor_buffer(bias, bias_bytes, bias_staged)
           : runtime.constant_buffer(bias, bias_bytes, &status,
                                     &bias_persistent, &bias_recyclable)
           : nullptr;
+  if (bias_staged) bias_persistent = false;
   cl_mem output_buffer =
-      status == CL_SUCCESS ? runtime.tensor_buffer(device, output, output_bytes, &status)
-                           : nullptr;
+      status == CL_SUCCESS
+          ? conv_tensor_buffer(output, output_bytes, output_staged)
+          : nullptr;
   const std::size_t partial_bytes =
       static_cast<std::size_t>(split_factor) * output_bytes;
   cl_mem partial_buffer = nullptr;
@@ -2866,7 +3003,14 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   if (status == CL_SUCCESS)
     status = clSetKernelArg(kernel, 4, sizeof(total), &total);
   const auto upload_start = std::chrono::steady_clock::now();
-  if (status == CL_SUCCESS)
+  if (status == CL_SUCCESS && weight_staged)
+    status = profiled_write(runtime, weight_buffer, CL_TRUE, 0,
+                            weight_bytes, weights, 0, nullptr, nullptr);
+  if (status == CL_SUCCESS && bias_staged)
+    status = profiled_write(runtime, bias_buffer, CL_TRUE, 0,
+                            bias_bytes, bias, 0, nullptr, nullptr);
+  const bool upload_input = !device.resident || input_staged;
+  if (status == CL_SUCCESS && upload_input)
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   input_bytes, input, 0, nullptr, &upload_event);
   const auto upload_end = std::chrono::steady_clock::now();
@@ -2931,22 +3075,24 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     }
   }
   const auto download_start = std::chrono::steady_clock::now();
-  if (status == CL_SUCCESS)
+  const bool download_output = !device.resident || output_staged;
+  if (status == CL_SUCCESS && download_output)
     status = profiled_read(runtime, output_buffer, CL_TRUE, 0,
-                                 output_bytes, output, 0, nullptr,
-                                 &download_event);
+                                  output_bytes, output, 0, nullptr,
+                                  &download_event);
   const auto download_end = std::chrono::steady_clock::now();
   if (status == CL_SUCCESS) {
     ++runtime.conv_profile.calls;
     if (pointwise_tiled) ++runtime.conv_profile.pointwise_calls;
-    const uint64_t upload_ns = event_duration_ns(upload_event);
+    const uint64_t upload_ns = upload_event ? event_duration_ns(upload_event) : 0;
     runtime.conv_profile.upload_device_ns += upload_ns;
     if (runtime.async_uploads) runtime.profile.upload_device_ns += upload_ns;
     const uint64_t kernel_ns = event_duration_ns(kernel_event);
     runtime.conv_profile.kernel_device_ns += kernel_ns;
     runtime.profile.kernel_device_ns += kernel_ns;
-    runtime.conv_profile.download_device_ns +=
-        event_duration_ns(download_event);
+    if (download_event)
+      runtime.conv_profile.download_device_ns +=
+          event_duration_ns(download_event);
     runtime.conv_profile.upload_host_blocking_ns += static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(upload_end -
                                                               upload_start)

@@ -92,9 +92,19 @@ if(WIN32)
     "${ONNXRUNTIME_ROOT}/include")
 endif()
 if(NOT WIN32)
+  find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime
+    HINTS
+      "${ONNXRUNTIME_ROOT}/../lib"
+      "${ONNXRUNTIME_ROOT}/lib"
+      "/opt/homebrew/opt/onnxruntime/lib"
+      "/usr/local/opt/onnxruntime/lib")
+  if(NOT ONNXRUNTIME_LIBRARY)
+    message(FATAL_ERROR "Could not locate the ONNX Runtime shared library")
+  endif()
   add_executable(gpu_baseline_smoke tests/gpu_baseline_smoke.cpp)
   target_include_directories(gpu_baseline_smoke PRIVATE
     "${ONNXRUNTIME_ROOT}/include")
   target_link_libraries(gpu_baseline_smoke PRIVATE
-    ${CMAKE_DL_LIBS})
+    ${CMAKE_DL_LIBS}
+    "${ONNXRUNTIME_LIBRARY}")
 endif()
