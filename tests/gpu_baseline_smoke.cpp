@@ -164,9 +164,24 @@ int main(int argc, char** argv) {
 
     const auto type_info = session.GetInputTypeInfo(0);
     const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-    const auto shape = tensor_info.GetShape();
+    auto shape = tensor_info.GetShape();
+    // Resolve the input batch only at Run time, leaving the session graph
+    // symbolic so dynamic Conv dispatch is actually exercised.
+    if (const char* batch = std::getenv("MISA_RUNTIME_BATCH")) {
+      if (shape.empty() || shape[0] != -1)
+        throw std::runtime_error("MISA_RUNTIME_BATCH requires a symbolic first dimension");
+      const auto value = std::stoll(batch);
+      if (value <= 0) throw std::runtime_error("Invalid runtime batch");
+      shape[0] = value;
+    }
+    size_t elements = 1;
+    for (auto dim : shape) {
+      if (dim <= 0 || static_cast<uint64_t>(dim) > SIZE_MAX / elements)
+        throw std::runtime_error("Unresolved or oversized input shape");
+      elements *= static_cast<size_t>(dim);
+    }
     if (tensor_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        tensor_info.GetElementCount() != input.size()) {
+        elements != input.size()) {
       throw std::runtime_error("YOLO input tensor shape/type mismatch");
     }
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,
