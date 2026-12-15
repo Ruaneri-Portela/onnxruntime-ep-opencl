@@ -34,7 +34,7 @@ inline size_t tensor_element_size(ONNXTensorElementDataType type) {
 }
 
 // ONNX multidirectional broadcasting: 1 expands to the other dimension,
- // including zero. A zero dimension is never expanded to a positive size.
+// including zero. A zero dimension is never expanded to a positive size.
 inline int64_t broadcast_dimension(int64_t a, int64_t b, const char* error) {
   if (a < 0 || b < 0 || (a != b && a != 1 && b != 1))
     throw std::runtime_error(error);
@@ -791,19 +791,16 @@ struct ResidentOp {
           : input_shape.size();
       if (dynamic_tile && parameter.size() != rank)
         throw std::runtime_error("Tile repeats rank mismatch");
-      if (dynamic_expand && parameter.size() != rank)
-        throw std::runtime_error("Expand target rank mismatch");
       std::vector<int64_t> input_dims(rank, 1);
       std::copy(input_shape.begin(), input_shape.end(),
                 input_dims.begin() + rank - input_shape.size());
       output_shape.resize(rank);
       if (dynamic_expand) {
-        output_shape = parameter;
+        std::vector<int64_t> target(rank, 1);
+        std::copy(parameter.begin(), parameter.end(), target.begin() + rank - parameter.size());
         for (size_t axis = 0; axis < rank; ++axis)
-          if (output_shape[axis] < 0 ||
-              (input_dims[axis] != 1 &&
-               input_dims[axis] != output_shape[axis]))
-            throw std::runtime_error("Expand dimensions are not broadcastable");
+          output_shape[axis] = broadcast_dimension(input_dims[axis], target[axis],
+              "Expand dimensions are not broadcastable");
       } else {
         for (size_t axis = 0; axis < rank; ++axis) {
           if (parameter[axis] < 0 ||
@@ -927,6 +924,10 @@ struct ResidentOp {
         } else {
           output_shape.push_back(input_shape[axis]);
         }
+      }
+      if (checked_shape_elements(output_shape, "Reduction output size overflow") == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
       }
       size_t reduction_count = 1, output_count = 1;
       std::vector<size_t> input_strides(rank, 1);
@@ -1141,12 +1142,10 @@ struct ResidentOp {
         throw std::runtime_error("Invalid dynamic OneHot axis/depth");
       output_shape = index_shape;
       output_shape.insert(output_shape.begin() + axis, onehot_depth);
-      size_t elements = 1;
-      for (const auto dim : output_shape) {
-        if (dim <= 0 || elements > std::numeric_limits<size_t>::max() /
-                                      static_cast<size_t>(dim))
-          throw std::runtime_error("Dynamic OneHot output size overflow");
-        elements *= static_cast<size_t>(dim);
+      const auto elements = checked_shape_elements(output_shape, "Dynamic OneHot output size overflow");
+      if (elements == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
       }
       const auto values_info = input_at(2).GetTensorTypeAndShapeInfo();
       const auto element_size = tensor_element_size(values_info.GetElementType());
@@ -1357,6 +1356,17 @@ struct ResidentOp {
       if (axis < 0) axis += static_cast<int>(rank);
       if (axis < 0 || axis >= static_cast<int>(rank))
         throw std::runtime_error("Dynamic ArgMax axis out of range");
+      if (input_shape[axis] <= 0)
+        throw std::runtime_error("Dynamic ArgMax requires a nonempty reduction axis");
+      output_shape = input_shape;
+      if (argmax_keepdims)
+        output_shape[axis] = 1;
+      else
+        output_shape.erase(output_shape.begin() + axis);
+      if (checked_shape_elements(output_shape, "Dynamic ArgMax output size overflow") == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
+      }
       size_t outer = 1, inner = 1;
       const auto axis_size = static_cast<size_t>(input_shape[axis]);
       for (int dim = 0; dim < axis; ++dim) {
@@ -1375,11 +1385,6 @@ struct ResidentOp {
               std::numeric_limits<size_t>::max() / inner)
         throw std::runtime_error("Dynamic ArgMax output size overflow");
       dispatch_size = outer * inner;
-      output_shape = input_shape;
-      if (argmax_keepdims)
-        output_shape[axis] = 1;
-      else
-        output_shape.erase(output_shape.begin() + axis);
       std::ostringstream kernel;
       kernel << "__kernel void apply(__global const float* x,"
                 "__global long* y){size_t i=get_global_id(0);"
@@ -1398,27 +1403,24 @@ struct ResidentOp {
       if (rank == 0 || rank > 8 || copy_axes.size() != rank)
         throw std::runtime_error("Invalid dynamic Transpose rank/permutation");
       const auto element_size = tensor_element_size(info.GetElementType());
-      std::vector<size_t> input_strides(rank, 1);
-      for (size_t dim = rank; dim > 1; --dim) {
-        const auto index = dim - 2;
-        const auto next = static_cast<size_t>(input_shape[index + 1]);
-        if (next == 0 || input_strides[index + 1] >
-                             std::numeric_limits<size_t>::max() / next)
-          throw std::runtime_error("Dynamic Transpose stride overflow");
-        input_strides[index] = input_strides[index + 1] * next;
-      }
       output_shape.resize(rank);
-      size_t elements = 1;
+      std::vector<bool> seen(rank, false);
       for (size_t axis = 0; axis < rank; ++axis) {
         const auto input_axis = static_cast<size_t>(copy_axes[axis]);
-        if (input_axis >= rank || input_shape[input_axis] <= 0)
-          throw std::runtime_error("Dynamic Transpose axis out of range");
+        if (input_axis >= rank || seen[input_axis])
+          throw std::runtime_error("Dynamic Transpose invalid permutation");
+        seen[input_axis] = true;
         output_shape[axis] = input_shape[input_axis];
-        const auto dim = static_cast<size_t>(output_shape[axis]);
-        if (elements > std::numeric_limits<size_t>::max() / dim)
-          throw std::runtime_error("Dynamic Transpose element count overflow");
-        elements *= dim;
       }
+      const auto elements = checked_shape_elements(output_shape, "Dynamic Transpose element count overflow");
+      if (elements == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
+      }
+      std::vector<size_t> input_strides(rank, 1);
+      for (size_t dim = rank; dim > 1; --dim)
+        input_strides[dim - 2] = input_strides[dim - 1] *
+                                static_cast<size_t>(input_shape[dim - 1]);
       if (elements > std::numeric_limits<size_t>::max() / element_size)
         throw std::runtime_error("Dynamic Transpose byte size overflow");
       dispatch_size = elements * element_size;
