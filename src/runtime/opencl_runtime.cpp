@@ -2346,6 +2346,7 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       if (std::strcmp(depth_setting,"16")==0) requested=16;
       if (std::strcmp(depth_setting,"8")==0) requested=8;
       if (std::strcmp(depth_setting,"4")==0) requested=4;
+      if (std::strcmp(depth_setting,"4")==0) requested=4;
     }
     const int depth = input_channels % requested == 0 ? requested : 8;
     const auto* pipeline_setting = std::getenv("OPENCL_EP_PIPELINE");
