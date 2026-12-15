@@ -440,12 +440,14 @@ struct RuntimeCache {
           stderr,
           "OpenCL profile vendor=0x%x writes=%llu kernels=%llu reads=%llu "
           "kernel_device_ms=%.3f submit_host_ms=%.3f upload_host_ms=%.3f "
-          "download_host_ms=%.3f\n",
+          "download_host_ms=%.3f conv_calls=%llu conv_device_ms=%.3f\n",
           device.vendor_id, static_cast<unsigned long long>(p.write_calls),
           static_cast<unsigned long long>(p.kernel_calls),
           static_cast<unsigned long long>(p.read_calls),
           p.kernel_device_ns / 1e6, p.kernel_submit_host_ns / 1e6,
-          p.upload_host_ns / 1e6, p.download_host_ns / 1e6);
+          p.upload_host_ns / 1e6, p.download_host_ns / 1e6,
+          static_cast<unsigned long long>(device.conv_profile.calls),
+          device.conv_profile.kernel_device_ns / 1e6);
     }
   }
 
@@ -1988,7 +1990,13 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       input_channels % 8 == 0 && output_channels % 32 == 0 &&
       input_count <= INT32_MAX && weight_count <= INT32_MAX && output_count <= INT32_MAX;
   const auto* wide_setting = std::getenv("OPENCL_EP_WIDE");
-  const int rows = (!wide_setting || *wide_setting != '0') && output_channels % 64 == 0 ? 8 : 4;
+  const auto* rows_setting = std::getenv("OPENCL_EP_ROWS");
+  // Wider channel tiles reduce weight reloads; Intel's 96 CUs lose
+  // occupancy with the larger register footprint.
+  const bool rows16 = output_channels % 128 == 0 &&
+      (rows_setting ? std::string(rows_setting) == "16" : device.vendor_id == 0x10de);
+  const int rows = rows16 ? 16
+      : (!wide_setting || *wide_setting != '0') && output_channels % 64 == 0 ? 8 : 4;
   const bool blocked = device.blocked_sums && weight_count / output_channels > 128;
   const unsigned block_k = output_height * output_width <= 64 ? 256 : 128;
   const std::size_t output_channel_tiles = flat ? output_channels / 8 : (output_channels + 3) / 4;
@@ -2000,6 +2008,10 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       work_count > std::numeric_limits<cl_uint>::max()) {
     throw std::invalid_argument("OpenCL Conv2D output is too large");
   }
+  const auto* tile_pos_setting = std::getenv("OPENCL_EP_TILE_POS");
+  const int tile_pos =
+      tile_pos_setting && std::string(tile_pos_setting) == "128" ? 128 : 64;
+  const int tile_lanes = tile_pos * 2;
   std::ostringstream source;
   if (gemm) {
     const auto* depth_setting = std::getenv("OPENCL_EP_TILE_K");
@@ -2011,16 +2023,19 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       if (std::strcmp(depth_setting,"8")==0) requested=8;
     }
     const int depth = input_channels % requested == 0 ? requested : 8;
-    // Implicit im2col: 128 lanes stage a 64-position tile and 32 or 64
-    // channels of weights per K tile, without a global im2col buffer.
+    // Implicit im2col: tile_lanes lanes stage a tile_pos-position tile and
+    // 32 or 64 channels of weights per K tile, without a global im2col buffer.
     source << "__kernel void conv2d(__global const float* x,__global const float* w,"
               "__global const float* b,__global float* y,ulong total){"
            << "const uint P=" << output_height * output_width << ",K=" << weight_count / output_channels
            << ",W=" << input_width << ",H=" << input_height << ",S=" << stride_width
            << ",OW=" << output_width << ";"
-              "uint t=get_local_id(0),g=get_group_id(0),base=g%((P+63)/64)*64,"
-              "oc=g/((P+63)/64)*" << rows*8 << ",r=t/16*" << rows << ",col=t%16;"
-              "__local float X[" << depth << "][64];__local float A[" << rows*8 << "][" << depth << "];";
+              "uint t=get_local_id(0),g=get_group_id(0),base=g%((P+"
+           << tile_pos - 1 << ")/" << tile_pos << ")*" << tile_pos << ","
+              "oc=g/((P+" << tile_pos - 1 << ")/" << tile_pos << ")*" << rows*8
+           << ",r=t/" << tile_pos / 4 << "*" << rows << ",col=t%" << tile_pos / 4 << ";"
+              "__local float X[" << depth << "][" << tile_pos << "];__local float A["
+           << rows*8 << "][" << depth << "];";
     for (int c = 0; c < rows; ++c)
       source << "float4 a" << c << "=0.f;";
     if (blocked) {
@@ -2028,9 +2043,10 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     }
     source << "for(uint k=0;k<K;k+=" << depth << "){uint p=base+col*4;"
               "uint wr=t/" << depth << ",wk=t%" << depth << ";";
-    for (int offset = 0; offset < rows*8; offset += 128/depth)
+    for (int offset = 0; offset < rows*8; offset += tile_lanes/depth)
       source << "A[" << offset << "+wr][wk]=w[(oc+" << offset << "+wr)*K+k+wk];";
-    source << "\n#pragma unroll\nfor(uint xi=t/16;xi<" << depth << ";xi+=8){uint j=k+xi;";
+    source << "\n#pragma unroll\nfor(uint xi=t/" << tile_pos / 4 << ";xi<"
+           << depth << ";xi+=8){uint j=k+xi;";
     if (spatial_shape && !spatial) {
       source << "for(uint d=0;d<4;++d){uint u=p+d;"
                 "uint iy=u/OW*S+j%9/3-1,ix=u%OW*S+j%3-1;"
@@ -2321,9 +2337,10 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     status = profiled_write(runtime, input_buffer, CL_TRUE, 0,
                                   input_bytes, input, 0, nullptr, &upload_event);
   const auto upload_end = std::chrono::steady_clock::now();
-  const std::size_t local = 128;
+  const std::size_t local = gemm ? std::size_t(tile_lanes) : 128;
   const std::size_t global = gemm
-      ? ((output_height * output_width + 63) / 64) * (output_channels / (rows*8)) * local
+      ? ((output_height * output_width + tile_pos - 1) / tile_pos) *
+            (output_channels / (rows * 8)) * local
       : work_count;
   if (status == CL_SUCCESS)
     status = profiled_kernel(runtime, kernel, 1, nullptr, &global,

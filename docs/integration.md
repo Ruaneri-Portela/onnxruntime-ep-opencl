@@ -57,6 +57,25 @@ por GPU para buffers livres e constantes do caminho legado, juntos (padrão:
 não inclui ativações vivas ou pesos residentes da sessão. O runtime rejeita
 alocações individuais acima de `CL_DEVICE_MAX_MEM_ALLOC_SIZE`.
 
+## Versão mínima do OpenCL
+
+O alvo é **OpenCL 1.2** (`CL_TARGET_OPENCL_VERSION 120`): fila in-order,
+buffers `cl_mem`, kernels OpenCL C 1.2. As GPUs de teste anunciam OpenCL 3.0
+com OpenCL C 1.2, então versões maiores não são necessárias.
+
+Ideias anotadas para versões mais novas, ainda não implementadas nem medidas:
+
+| Recurso | Versão | Uso potencial |
+|---|---|---|
+| Subgrupos (`cl_khr_subgroups`) | 2.0/3.0 | Reduções e GEMM com exchange de registradores, sem barreiras de workgroup |
+| `clCreateCommandQueueWithProperties` | 2.0 | Fila out-of-order com dependências explícitas por evento |
+| SVM (`CL_DEVICE_SVM_*`) | 2.0 | Evitar staging em memória unificada, somente após medir zero-copy real |
+| Cache de binários (`clGetProgramInfo`) | 1.2 já permite | Reduzir o cold start de compilação entre processos |
+| FP16 (`cl_khr_fp16`) | 1.2 extensão | Só com teste de tolerância; não adotar por padrão |
+
+Esses recursos exigiriam capability probe e testes próprios; nada foi adotado
+sem medição.
+
 ## Diagnóstico
 
 | Sintoma | Verificação |
@@ -73,6 +92,10 @@ alocações individuais acima de `CL_DEVICE_MAX_MEM_ALLOC_SIZE`.
 O padrão é 8. K=16 na NVIDIA encurtou rodadas curtas, mas falhou numa rodada
 longa com exceção do driver; permanece experimental (ver [guia](guide.md)).
 O valor volta a 8 se a dimensão não for divisível pela profundidade escolhida.
+`OPENCL_EP_ROWS=8` ou `16` fixa os canais por workgroup do GEMM. O padrão é
+16 na NVIDIA (128 canais) e 8 na Intel (64), quando a dimensão permite.
+`OPENCL_EP_TILE_POS=64` ou `128` fixa as posições por workgroup; 128 e 96 não
+superaram 64 e ficam experimentais.
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.

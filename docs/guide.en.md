@@ -24,8 +24,8 @@ A checked box means a specific verification in this environment.
 | M6 | ☑ Command profile and manual tile tests | Autotuning, per-partition cost, persistent binary cache and occupancy counters |
 | M7 | ☑ Release build and local install | Linux/ARM CI, sanitizers, wheel and portability tests |
 
-The 20+100 protocol confirmed the 1.2× goal on the Iris and came close on the
-RTX. The K=16 driver fault is documented below as an open limitation.
+The 20+100 protocol confirmed the 1.2× goal on both GPUs.
+The K=16 driver fault is documented below as an open limitation.
 
 ## Device evidence and coverage
 
@@ -77,16 +77,16 @@ measurements per GPU and block. All eight runs passed on the four outputs.
 
 | GPU | Backend | p50 | p95 | p99 | Mean | Inferences/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX 3050 | OpenCL | 73.91 | 80.22 | 86.10 | 74.05 | 13.50 |
-| RTX 3050 | WebGPU | 82.86 | 96.64 | 99.91 | 83.75 | 11.94 |
-| Iris Xe | OpenCL | 170.31 | 178.99 | 181.08 | 171.30 | 5.84 |
-| Iris Xe | WebGPU | 276.05 | 298.23 | 326.83 | 279.62 | 3.58 |
+| RTX 3050 | OpenCL | 58.55 | 63.25 | 66.13 | 58.80 | 17.01 |
+| RTX 3050 | WebGPU | 86.10 | 107.03 | 118.39 | 88.59 | 11.29 |
+| Iris Xe | OpenCL | 190.42 | 200.53 | 202.66 | 190.89 | 5.24 |
+| Iris Xe | WebGPU | 300.35 | 333.45 | 343.39 | 305.39 | 3.27 |
 
-Latency was reduced by 11.58% on the RTX and 38.74% on the Iris; the
-WebGPU/OpenCL ratio is 1.13× and 1.63×. That beats the aspirational 1.2× goal
-only on the Iris. Session creation took 335–362 ms on OpenCL and 635–741 ms
-on WebGPU, without controlling the driver shader cache. The first `Run` took
-245–346 ms on OpenCL, already including kernel compilation.
+Latency was reduced by 33.63% on the RTX and 37.49% on the Iris; the
+WebGPU/OpenCL ratio is 1.51× and 1.60×. That beats the aspirational 1.2× goal
+on both GPUs. Session creation took 421–751 ms on OpenCL and 1.00–1.46 s on
+WebGPU, without controlling the driver shader cache. The first `Run` took
+320–1,025 ms on OpenCL, already including kernel compilation.
 
 ### Incident during the protocol
 

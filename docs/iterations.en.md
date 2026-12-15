@@ -32,7 +32,11 @@ between processes may include clock variation.
 | K=8, 16, 32 | 74.05 / 185.56; 66.00 / 189.54; 64.77 / 242.84 | 5 inferences per test |
 | K=16, 8 | 62.55 / 199.73; 109.24 / 188.59 | K=32 regressed on the Iris |
 | ABBA Release K=16 RTX and K=8 Iris | 91.57 / 191.28; 69.16 / 189.07 | Short run, high variance |
-| 20+100 protocol, K=8 | 74.05 / 171.30 | WebGPU 83.75 / 279.62; [current comparison](yolo-performance.en.md) |
+| 20+100 protocol, K=8 | 74.05 / 171.30 | WebGPU 83.75 / 279.62; [earlier comparison](yolo-performance.en.md) |
+| 16 channel rows | 52.64 / 164.79 | NVIDIA default; 8 rows on Intel; full suite |
+| 128 positions × 256 lanes | ~126 / 191 | Worse than 64 positions; not adopted |
+| K=16 with 16 rows | 49.57 / — | ~8% better, but K=16 already failed a long run |
+| Final 20+100 protocol | 58.80 / 190.89 | WebGPU 88.59 / 305.39; [guide](guide.en.md) |
 
 ### Unified model in TraceCapture
 

@@ -23,7 +23,7 @@ Uma caixa marcada indica uma verificação específica neste ambiente.
 | M6 | ☑ Perfil de comandos e testes manuais de tiles | Autotuning, custo por partição, cache binário persistente e contadores de ocupação |
 | M7 | ☑ Build Release e instalação local | CI Linux/ARM, sanitizers, wheel e testes de portabilidade |
 
-O protocolo 20+100 confirmou a meta de 1,2× na Iris e a proximidade na RTX.
+O protocolo 20+100 confirmou a meta de 1,2× nas duas GPUs.
 O defeito do driver com K=16 está documentado abaixo como limitação aberta.
 
 ## Evidência de dispositivo e cobertura
@@ -76,16 +76,16 @@ GPU e bloco. As oito execuções passaram nas quatro saídas.
 
 | GPU | Backend | p50 | p95 | p99 | Média | Inferências/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX 3050 | OpenCL | 73,91 | 80,22 | 86,10 | 74,05 | 13,50 |
-| RTX 3050 | WebGPU | 82,86 | 96,64 | 99,91 | 83,75 | 11,94 |
-| Iris Xe | OpenCL | 170,31 | 178,99 | 181,08 | 171,30 | 5,84 |
-| Iris Xe | WebGPU | 276,05 | 298,23 | 326,83 | 279,62 | 3,58 |
+| RTX 3050 | OpenCL | 58,55 | 63,25 | 66,13 | 58,80 | 17,01 |
+| RTX 3050 | WebGPU | 86,10 | 107,03 | 118,39 | 88,59 | 11,29 |
+| Iris Xe | OpenCL | 190,42 | 200,53 | 202,66 | 190,89 | 5,24 |
+| Iris Xe | WebGPU | 300,35 | 333,45 | 343,39 | 305,39 | 3,27 |
 
-Latência reduzida em 11,58% na RTX e 38,74% na Iris; a razão WebGPU/OpenCL
-é 1,13× e 1,63×. Isso supera a meta aspiracional de 1,2× apenas na Iris.
-Criação de sessão foi 335–362 ms no OpenCL e 635–741 ms no WebGPU, sem
-controle de cache de shaders do driver. O primeiro `Run` foi 245–346 ms no
-OpenCL, já incluindo compilação de kernels.
+Latência reduzida em 33,63% na RTX e 37,49% na Iris; a razão WebGPU/OpenCL
+é 1,51× e 1,60×. Isso supera a meta aspiracional de 1,2× nas duas GPUs.
+Criação de sessão foi 421–751 ms no OpenCL e 1,00–1,46 s no WebGPU, sem
+controle de cache de shaders do driver. O primeiro `Run` foi 320–1.025 ms
+no OpenCL, já incluindo compilação de kernels.
 
 ### Incidente durante o protocolo
 

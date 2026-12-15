@@ -32,7 +32,11 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | K=8, 16, 32 | 74,05 / 185,56; 66,00 / 189,54; 64,77 / 242,84 | 5 inferências por teste |
 | K=16, 8 | 62,55 / 199,73; 109,24 / 188,59 | K=32 regressivo na Iris |
 | ABBA Release K=16 RTX e K=8 Iris | 91,57 / 191,28; 69,16 / 189,07 | Resultado curto, alta variância |
-| Protocolo 20+100, K=8 | 74,05 / 171,30 | WebGPU 83,75 / 279,62; [comparação atual](yolo-performance.md) |
+| Protocolo 20+100, K=8 | 74,05 / 171,30 | WebGPU 83,75 / 279,62; [comparação anterior](yolo-performance.md) |
+| 16 linhas de canais | 52,64 / 164,79 | Padrão NVIDIA; 8 linhas na Intel; bateria completa |
+| 128 posições × 256 lanes | ~126 / 191 | Pior que 64 posições; não adotado |
+| K=16 com 16 linhas | 49,57 / — | ~8% melhor, mas o K=16 já falhou numa rodada longa |
+| Protocolo 20+100 final | 58,80 / 190,89 | WebGPU 88,59 / 305,39; [guia](guide.md) |
 
 ### Modelo unificado no TraceCapture
 

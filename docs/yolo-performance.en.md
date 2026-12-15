@@ -10,17 +10,17 @@ Windows x64, prebuilt ORT 1.32.0, RTX 3050 Laptop and Iris Xe. Ninja/MinGW
 Release build. One session per GPU, without profiling during latency
 measurements. All 12 combinations passed the differential test, including
 the last measured inference. The table shows the 20-run suite with the weight
-cache and K=8, the current default. The guide's 100-run protocol appears in
-the next section.
+cache, K=8 and 16 channel rows on NVIDIA (8 on Intel). The guide's 100-run
+protocol appears in the next section.
 
-| Model | RTX mean / p95 (ms) | Iris mean / p95 (ms) |
+| Model | RTX mean (ms) | Iris mean (ms) |
 |---|---:|---:|
-| YOLO FP32 | 66.73 / 75.86 | 186.55 / 193.31 |
-| YOLO INT8 v3 | 114.33 / 118.45 | 360.43 / 385.87 |
-| Vertical FP32 | 36.23 / 40.44 | 67.39 / 70.49 |
-| Vertical INT8 v2 | 37.28 / 42.72 | 67.27 / 68.60 |
-| Horizontal FP32 | 40.51 / 46.88 | 68.30 / 69.49 |
-| Horizontal INT8 v2 | 37.42 / 40.59 | 70.55 / 74.13 |
+| YOLO FP32 | 52.64 | 164.79 |
+| YOLO INT8 v3 | 96.43 | 267.31 |
+| Vertical FP32 | 26.34 | 63.68 |
+| Vertical INT8 v2 | 27.67 | 65.02 |
+| Horizontal FP32 | 27.43 | 64.66 |
+| Horizontal INT8 v2 | 27.43 | 64.96 |
 
 ## Comparison with WebGPU 0.6.0
 
@@ -29,14 +29,14 @@ measurements per process, in OpenCL / WebGPU / WebGPU / OpenCL order.
 
 | GPU | OpenCL A1 / A2 (mean) | WebGPU B1 / B2 (mean) | p50 OpenCL / WebGPU | Mean reduction |
 |---|---:|---:|---:|---:|
-| RTX | 74.00 / 74.11 | 85.26 / 82.24 | 73.91 / 82.86 | 11.58% |
-| Iris | 168.63 / 173.96 | 282.27 / 276.97 | 170.31 / 276.05 | 38.74% |
+| RTX | 57.43 / 60.18 | 87.11 / 90.07 | 58.55 / 86.10 | 33.63% |
+| Iris | 188.07 / 193.70 | 312.09 / 298.68 | 190.42 / 300.35 | 37.49% |
 
 Reduction = `100 × (1 − OpenCL mean / WebGPU mean)`. The 200 samples per
 backend and GPU are in `docs/guide-abba.txt`; the chart is
-`docs/guide-abba.svg`. The 1.2× goal was reached on the Iris (1.63×) but not
-on the RTX (1.13×). In the earlier short run the RTX reached a 13.69%
-reduction.
+`docs/guide-abba.svg`. The WebGPU/OpenCL ratio is 1.51× on the RTX and 1.60×
+on the Iris, so the aspirational 1.2× goal was reached on both GPUs. The
+previous run had 74.05 / 171.30 in the same order, with process variation.
 
 WebGPU did not create OCR sessions without CPU fallback. On YOLO INT8 it ran
 but did not pass the numeric comparison. Those cases do not provide a valid

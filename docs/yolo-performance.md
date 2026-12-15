@@ -10,17 +10,17 @@ Windows x64, ORT pré-compilado 1.32.0, RTX 3050 Laptop e Iris Xe. Build
 Ninja/MinGW Release. Uma sessão por GPU, sem profiling nas medições de
 latência. As 12 combinações passaram no teste diferencial, inclusive na
 última inferência medida. A tabela mostra a bateria de 20 medições com o
-cache de pesos e K=8, o padrão atual. O protocolo de 100 medições do guia
-aparece na seção seguinte.
+cache de pesos, K=8 e 16 linhas de canais na NVIDIA (8 na Intel).
+O protocolo de 100 medições do guia aparece na seção seguinte.
 
-| Modelo | RTX média / p95 (ms) | Iris média / p95 (ms) |
+| Modelo | RTX média (ms) | Iris média (ms) |
 |---|---:|---:|
-| YOLO FP32 | 66,73 / 75,86 | 186,55 / 193,31 |
-| YOLO INT8 v3 | 114,33 / 118,45 | 360,43 / 385,87 |
-| Vertical FP32 | 36,23 / 40,44 | 67,39 / 70,49 |
-| Vertical INT8 v2 | 37,28 / 42,72 | 67,27 / 68,60 |
-| Horizontal FP32 | 40,51 / 46,88 | 68,30 / 69,49 |
-| Horizontal INT8 v2 | 37,42 / 40,59 | 70,55 / 74,13 |
+| YOLO FP32 | 52,64 | 164,79 |
+| YOLO INT8 v3 | 96,43 | 267,31 |
+| Vertical FP32 | 26,34 | 63,68 |
+| Vertical INT8 v2 | 27,67 | 65,02 |
+| Horizontal FP32 | 27,43 | 64,66 |
+| Horizontal INT8 v2 | 27,43 | 64,96 |
 
 ## Comparação com WebGPU 0.6.0
 
@@ -29,13 +29,14 @@ medições por processo, em ordem OpenCL / WebGPU / WebGPU / OpenCL.
 
 | GPU | OpenCL A1 / A2 (média) | WebGPU B1 / B2 (média) | p50 OpenCL / WebGPU | Redução da média |
 |---|---:|---:|---:|---:|
-| RTX | 74,00 / 74,11 | 85,26 / 82,24 | 73,91 / 82,86 | 11,58% |
-| Iris | 168,63 / 173,96 | 282,27 / 276,97 | 170,31 / 276,05 | 38,74% |
+| RTX | 57,43 / 60,18 | 87,11 / 90,07 | 58,55 / 86,10 | 33,63% |
+| Iris | 188,07 / 193,70 | 312,09 / 298,68 | 190,42 / 300,35 | 37,49% |
 
 Redução = `100 × (1 − média OpenCL / média WebGPU)`. As 200 amostras por
 backend e GPU estão em `docs/guide-abba.txt`; o gráfico, em
-`docs/guide-abba.svg`. A meta de 1,2× foi atingida na Iris (1,63×) e não na
-RTX (1,13×). Na rodada curta anterior a RTX chegou a 13,69% de redução.
+`docs/guide-abba.svg`. A razão WebGPU/OpenCL é 1,51× na RTX e 1,60× na Iris,
+portanto a meta aspiracional de 1,2× foi atingida nas duas GPUs. A rodada
+anterior tinha 74,05 / 171,30 na mesma ordem, com variação entre processos.
 
 O WebGPU não criou sessões OCR sem fallback CPU. Em YOLO INT8, executou mas
 não passou a comparação numérica. Esses casos não fornecem baseline válida

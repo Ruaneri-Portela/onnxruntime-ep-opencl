@@ -59,6 +59,25 @@ zero disables retention). Use a non-negative decimal integer. The limit does
 not include live activations or the session's resident weights. The runtime
 rejects individual allocations above `CL_DEVICE_MAX_MEM_ALLOC_SIZE`.
 
+## Minimum OpenCL version
+
+The target is **OpenCL 1.2** (`CL_TARGET_OPENCL_VERSION 120`): in-order queue,
+`cl_mem` buffers, OpenCL C 1.2 kernels. The test GPUs advertise OpenCL 3.0
+with OpenCL C 1.2, so higher versions are not required.
+
+Ideas noted for newer versions, not implemented or measured yet:
+
+| Feature | Version | Potential use |
+|---|---|---|
+| Subgroups (`cl_khr_subgroups`) | 2.0/3.0 | Reductions and GEMM with register exchange, no workgroup barriers |
+| `clCreateCommandQueueWithProperties` | 2.0 | Out-of-order queue with explicit event dependencies |
+| SVM (`CL_DEVICE_SVM_*`) | 2.0 | Avoid staging on unified memory, only after measuring real zero-copy |
+| Binary cache (`clGetProgramInfo`) | 1.2 already allows | Reduce compilation cold start across processes |
+| FP16 (`cl_khr_fp16`) | 1.2 extension | Only with tolerance tests; not a default |
+
+These would require a capability probe and their own tests; nothing was
+adopted without measurement.
+
 ## Diagnostics
 
 | Symptom | Check |
@@ -75,6 +94,10 @@ rejects individual allocations above `CL_DEVICE_MAX_MEM_ALLOC_SIZE`.
 is 8. K=16 on NVIDIA shortened short runs but failed a long run with a driver
 exception; it remains experimental (see the [guide](guide.en.md)). The value
 falls back to 8 if the dimension is not divisible by the chosen depth.
+`OPENCL_EP_ROWS=8` or `16` sets GEMM channels per workgroup. The default is
+16 on NVIDIA (128 channels) and 8 on Intel (64) when the dimension allows.
+`OPENCL_EP_TILE_POS=64` or `128` sets positions per workgroup; 128 and 96 did
+not beat 64 and remain experimental.
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.
