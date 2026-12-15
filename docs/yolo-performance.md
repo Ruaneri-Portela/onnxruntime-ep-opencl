@@ -74,14 +74,14 @@ Mesmo modelo `best.onnx`, FP32, 20 execuções aquecidas ou uma rodada do runner
 | Windows (Asus-De-Nero) | RTX 3050 | 52,6–58,8 ms | ~295–313 ms | 84–89 ms |
 | Windows | Iris Xe | 165–190 ms | — | 280–305 ms |
 | mercotainer | RTX 5090 | 29,5–32,5 ms | 241–266 ms | 29,1 ms |
-| mercotainer | AMD Radeon iGPU (rusticl) | 721,6 ms | 241–266 ms | — |
+| mercotainer | AMD Radeon iGPU (rusticl) | 721,6 ms | 241–266 ms | 611,1 ms |
 | jetsonorinnano | Orin (PoCL CUDA) | 182,6 ms | 924,9 ms | — |
 | WSL Ubuntu | RTX 3050 (PoCL CUDA) | 119,9 ms | 421 ms | — |
 | WSL Ubuntu | PoCL CPU (i7-12700H) | 4.163 ms | 421 ms | — |
 
 Todos os casos com número passaram na comparação diferencial contra a CPU do
-host. O WebGPU do mercotainer usa o adaptador NVIDIA via Vulkan; na iGPU AMD
-não foi medido. Os subgrafos `If` do OCR continuam na CPU em todos os hosts,
+host. O WebGPU do mercotainer usa o adaptador NVIDIA via Vulkan, e na iGPU AMD
+foi medido no adaptador 1 (611,1 ms). Os subgrafos `If` do OCR continuam na CPU em todos os hosts,
 pelas formas dinâmicas.
 
 ## Reprodução

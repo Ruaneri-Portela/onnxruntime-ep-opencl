@@ -74,14 +74,14 @@ Same `best.onnx` model, FP32, 20 warmed runs or one runner pass.
 | Windows (Asus-De-Nero) | RTX 3050 | 52.6–58.8 ms | ~295–313 ms | 84–89 ms |
 | Windows | Iris Xe | 165–190 ms | — | 280–305 ms |
 | mercotainer | RTX 5090 | 29.5–32.5 ms | 241–266 ms | 29.1 ms |
-| mercotainer | AMD Radeon iGPU (rusticl) | 721.6 ms | 241–266 ms | — |
+| mercotainer | AMD Radeon iGPU (rusticl) | 721.6 ms | 241–266 ms | 611.1 ms |
 | jetsonorinnano | Orin (PoCL CUDA) | 182.6 ms | 924.9 ms | — |
 | WSL Ubuntu | RTX 3050 (PoCL CUDA) | 119.9 ms | 421 ms | — |
 | WSL Ubuntu | PoCL CPU (i7-12700H) | 4,163 ms | 421 ms | — |
 
 Every case with a number passed the differential comparison against the
-host CPU. WebGPU on mercotainer uses the NVIDIA adapter through Vulkan; it was
-not measured on the AMD iGPU. The OCR `If` subgraphs stay on the CPU on every
+host CPU. WebGPU on mercotainer uses the NVIDIA adapter through Vulkan, and on the AMD
+iGPU it was measured on adapter 1 (611.1 ms). The OCR `If` subgraphs stay on the CPU on every
 host because of their dynamic shapes.
 
 ## Reproduction
