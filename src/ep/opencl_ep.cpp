@@ -1018,6 +1018,76 @@ static void read_host_metadata(const opencl_ep::DeviceInfo& device,
   }
 }
 
+// Structural Conv support independent of concrete dimensions. The kernel is
+// built from the real shapes on first execution, so dynamic OCR batches work.
+static bool dynamic_conv_node(const Ort::ConstNode& node,
+                              std::vector<int64_t>& weight_shape,
+                              std::vector<int64_t>& strides,
+                              std::vector<int64_t>& pads,
+                              std::vector<int64_t>& dilations,
+                              int64_t& groups, bool& has_bias) {
+  if (node.GetOperatorType() != "Conv" ||
+      (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx") ||
+      node.GetSinceVersion() < 1 || node.GetSinceVersion() > 18)
+    return false;
+  const auto inputs = node.GetInputs();
+  const auto outputs = node.GetOutputs();
+  if ((inputs.size() != 2 && inputs.size() != 3) || outputs.size() != 1 ||
+      !inputs[0] || !inputs[1] || !outputs[0])
+    return false;
+  has_bias = inputs.size() == 3 && inputs[2] != nullptr &&
+             !inputs[2].GetName().empty();
+  strides = {1, 1};
+  dilations = {1, 1};
+  pads = {0, 0, 0, 0};
+  groups = 1;
+  for (const auto& attribute : node.GetAttributes()) {
+    const auto name = attribute.GetName();
+    if (name == "auto_pad") {
+      std::string value;
+      Ort::ThrowOnError(attribute.GetValue(value));
+      if (value != "NOTSET") return false;
+    } else if (name == "strides") {
+      Ort::ThrowOnError(attribute.GetValueArray(strides));
+    } else if (name == "dilations") {
+      Ort::ThrowOnError(attribute.GetValueArray(dilations));
+    } else if (name == "pads") {
+      Ort::ThrowOnError(attribute.GetValueArray(pads));
+    } else if (name == "group") {
+      Ort::ThrowOnError(attribute.GetValue(groups));
+    }
+  }
+  if (strides.size() != 2 || dilations.size() != 2 || pads.size() != 4 ||
+      groups <= 0)
+    return false;
+  const auto tensor = [](const Ort::ConstValueInfo& value) {
+    return value.TypeInfo().GetTensorTypeAndShapeInfo();
+  };
+  const auto x = tensor(inputs[0]);
+  const auto w = tensor(inputs[1]);
+  const auto y = tensor(outputs[0]);
+  constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  if (x.GetElementType() != fp || w.GetElementType() != fp ||
+      y.GetElementType() != fp)
+    return false;
+  const auto x_shape = x.GetShape();
+  const auto w_shape = w.GetShape();
+  if (x_shape.size() != 4 || w_shape.size() != 4 ||
+      y.GetShape().size() != 4)
+    return false;
+  for (auto d : w_shape)
+    if (d <= 0) return false;
+  if (x_shape[1] > 0 && x_shape[1] != w_shape[1] * groups) return false;
+  if (has_bias) {
+    const auto b = tensor(inputs[2]);
+    if (b.GetElementType() != fp ||
+        b.GetShape() != std::vector<int64_t>{w_shape[0]})
+      return false;
+  }
+  weight_shape = w_shape;
+  return true;
+}
+
 // Structural Gemm/MatMul support independent of concrete dimensions, so the
 // kernel can be specialized at run time when shapes are dynamic.
 static bool dynamic_gemm_enabled() {
@@ -1067,6 +1137,9 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   std::vector<size_t> gemm_slots;
   std::mutex dynamic_mutex;
   std::unordered_map<std::string, opencl_ep::ResidentOp> dynamic_plans;
+  // Runtime-specialized Conv for dynamic shapes.
+  bool dynamic_conv{};
+  std::vector<size_t> conv_slots;
 
   OrtStatus* run_dynamic_gemm(Ort::KernelContext& context) {
     const auto x = context.GetInput(gemm_slots[0]);
@@ -1467,6 +1540,87 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         g_elementwise_compute_counts[
             static_cast<size_t>(self->op)]
             .fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      if (self->dynamic_conv) {
+        const auto input = context.GetInput(self->conv_slots[0]);
+        const auto info = input.GetTensorTypeAndShapeInfo();
+        const auto& ws = self->conv_weight_shape;
+        if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic Conv requires FP32");
+        const auto shape = info.GetShape();
+        if (shape.size() != 4 || ws.size() != 4 ||
+            shape[1] != ws[1] * self->conv_groups)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic Conv input mismatch");
+        const int64_t oh =
+            (shape[2] + self->conv_pads[0] + self->conv_pads[2] -
+             self->conv_dilations[0] * (ws[2] - 1) - 1) /
+                self->conv_strides[0] + 1;
+        const int64_t ow =
+            (shape[3] + self->conv_pads[1] + self->conv_pads[3] -
+             self->conv_dilations[1] * (ws[3] - 1) - 1) /
+                self->conv_strides[1] + 1;
+        if (oh <= 0 || ow <= 0)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic Conv output is empty");
+        const std::vector<int64_t> out_shape{shape[0], ws[0], oh, ow};
+        const auto weights = context.GetInput(self->conv_slots[1]);
+        const auto w_info = weights.GetTensorTypeAndShapeInfo();
+        if (w_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            w_info.GetShape() != ws)
+          return status(self->api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic Conv weight mismatch");
+        using Staged = std::unique_ptr<_cl_mem,
+                                       decltype(&opencl_ep::release_resident_buffer)>;
+        Staged staged_weights(nullptr, opencl_ep::release_resident_buffer);
+        Staged staged_bias(nullptr, opencl_ep::release_resident_buffer);
+        // ORT can hand initializers in host memory at a mixed boundary.
+        const auto device_data = [&](const void* raw, std::size_t bytes,
+                                     Staged& owner) -> const float* {
+          auto handle = static_cast<cl_mem>(const_cast<void*>(raw));
+          if (opencl_ep::is_resident_buffer(self->device, handle))
+            return reinterpret_cast<const float*>(handle);
+          owner.reset(opencl_ep::allocate_resident_buffer(self->device, bytes));
+          opencl_ep::write_resident_buffer(self->device, owner.get(), raw, bytes);
+          return reinterpret_cast<const float*>(owner.get());
+        };
+        std::size_t weight_count = 1;
+        for (auto d : ws) weight_count *= static_cast<std::size_t>(d);
+        const float* weight_data =
+            device_data(weights.GetTensorRawData(), weight_count * sizeof(float),
+                        staged_weights);
+        const float* bias_data = nullptr;
+        if (self->conv_has_bias) {
+          const auto bias = context.GetInput(self->conv_slots[2]);
+          const auto b_info = bias.GetTensorTypeAndShapeInfo();
+          if (b_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+              b_info.GetShape() != std::vector<int64_t>{ws[0]})
+            return status(self->api, ORT_INVALID_ARGUMENT,
+                          "OpenCL dynamic Conv bias mismatch");
+          bias_data = device_data(bias.GetTensorRawData(),
+                                  static_cast<std::size_t>(ws[0]) * sizeof(float),
+                                  staged_bias);
+        }
+        auto output = context.GetOutput(0, out_shape);
+        opencl_ep::execute_conv2d(
+            self->device, input.GetTensorData<float>(), weight_data, bias_data,
+            output.GetTensorMutableData<float>(),
+            static_cast<std::size_t>(shape[0]),
+            static_cast<std::size_t>(shape[1]),
+            static_cast<std::size_t>(shape[2]),
+            static_cast<std::size_t>(shape[3]),
+            static_cast<std::size_t>(ws[0]), static_cast<std::size_t>(oh),
+            static_cast<std::size_t>(ow), static_cast<std::size_t>(ws[2]),
+            static_cast<std::size_t>(ws[3]),
+            static_cast<std::size_t>(self->conv_strides[0]),
+            static_cast<std::size_t>(self->conv_strides[1]),
+            static_cast<std::size_t>(self->conv_pads[0]),
+            static_cast<std::size_t>(self->conv_pads[1]),
+            static_cast<std::size_t>(self->conv_dilations[0]),
+            static_cast<std::size_t>(self->conv_dilations[1]),
+            static_cast<std::size_t>(self->conv_groups), self->conv_silu);
         return nullptr;
       }
       if (self->conv) {
@@ -2388,7 +2542,15 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
                       concat_output) ||
           is_pool || (ep.device_.resident && opencl_ep::make_resident_op(node).global) ||
           (ep.device_.resident && dynamic_gemm_enabled() && dynamic_gemm_node(node) &&
-           opencl_ep::make_resident_op(node).global == 0);
+           opencl_ep::make_resident_op(node).global == 0) ||
+          (ep.device_.resident && dynamic_gemm_enabled() &&
+           [&] {
+             std::vector<int64_t> x, w, y, s, p, d;
+             int64_t g = 1;
+             bool b = false;
+             return dynamic_conv_node(node, w, s, p, d, g, b) &&
+                    !conv2d_node(node, x, w, y, s, p, d, g, b);
+           }());
       if (!supported && std::getenv("OPENCL_EP_TRACE"))
         std::fprintf(stderr, "Rejected %s %s\n", node.GetOperatorType().c_str(), node.GetName().c_str());
       if (supported) {
@@ -2503,6 +2665,40 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           info->gemm_slots.push_back(slot(node_inputs[2].GetName()));
         infos[i] = info.release();
         continue;
+      }
+      if (ep.device_.resident && nodes.size() == 1 &&
+          dynamic_gemm_enabled() && nodes[0].GetOperatorType() == "Conv") {
+        std::vector<int64_t> dw, ds, dp, dd;
+        int64_t dg = 1;
+        bool db = false;
+        std::vector<int64_t> sx, sw, sy, ss, sp, sd;
+        int64_t sg = 1;
+        bool sb = false;
+        if (dynamic_conv_node(nodes[0], dw, ds, dp, dd, dg, db) &&
+            !conv2d_node(nodes[0], sx, sw, sy, ss, sp, sd, sg, sb)) {
+          const auto node_inputs = nodes[0].GetInputs();
+          const auto inputs = Ort::ConstNode(fused_nodes[i]).GetInputs();
+          const auto slot = [&](const std::string& name) -> size_t {
+            for (size_t j = 0; j < inputs.size(); ++j)
+              if (inputs[j].GetName() == name) return j;
+            throw std::runtime_error("Missing dynamic Conv input: " + name);
+          };
+          auto info =
+              std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
+          info->dynamic_conv = true;
+          info->conv_weight_shape = dw;
+          info->conv_strides = ds;
+          info->conv_pads = dp;
+          info->conv_dilations = dd;
+          info->conv_groups = dg;
+          info->conv_has_bias = db;
+          info->conv_slots = {slot(node_inputs[0].GetName()),
+                              slot(node_inputs[1].GetName())};
+          if (db)
+            info->conv_slots.push_back(slot(node_inputs[2].GetName()));
+          infos[i] = info.release();
+          continue;
+        }
       }
       std::vector<int64_t> silu_shape;
       const Ort::ConstNode* conv_silu_conv = nullptr;

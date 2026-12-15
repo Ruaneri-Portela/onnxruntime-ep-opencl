@@ -41,6 +41,7 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | K=4 | 69,47 / 207,57 | Mais barreiras que K=8; K=8 deu 59,71 / 196,37 |
 | 32 linhas de canal | 88,1 / 1036,9 | Spill de registradores; 16 linhas deu 64,5 / 224,1 |
 | Gemm/MatMul dinâmicos (JIT) | 49,4 / 99,6 | Controle 52,2 / 98,9 no OCR; dentro do ruído |
+| Conv dinâmico (JIT) | 60,2 / 95,9 | Controle 61,4 / 95,0 no OCR; dentro do ruído |
 | Cadeias elementwise | 43,85 / 84,87 | Controle 37,21 / 87,82; opt-in |
 
 A RTX 3050 operou a 1740 MHz (máximo 2100) e 16–22 W sob carga, com
