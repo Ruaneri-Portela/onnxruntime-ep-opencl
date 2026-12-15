@@ -44,6 +44,27 @@ speed baseline.
 
 ![Latency evolution and per-model suite](yolo-performance-history.svg)
 
+## Unified pipeline in TraceCapture
+
+On 2026-12-14, CaptureAPI's `TraceCapture.exe` ran the unified model
+`container_ocr_tracker_if.onnx` (opset 18; 1,488 nodes in the main graph and
+two `If` subgraphs of 1,162 nodes) on `video2.mkv`, seek 475 s, 100 measured
+frames after 5 warmups, with `MISA_UNIFIED_IMAGE_HW=1440x2560`.
+
+| Provider | GPU | Mean (ms) | p50 (ms) | p95 (ms) | Detections |
+|---|---|---:|---:|---:|---:|
+| OpenCL | RTX 3050 | 176.24 | 143.11 | 291.90 | 613 |
+| OpenCL | Iris Xe | 241.50 | 239.16 | 260.81 | 613 |
+| CPU | — | 338.42 | 312.67 | 516.76 | 613 |
+
+Mean speedup was 1.92× on the RTX and 1.40× on the Iris; at p50, 2.19× and
+1.31×. All 613 detections match across the three runs, validating the
+end-to-end pipeline result, although the runner does not compare intermediate
+tensors. The EP covers the main graph (889 claimed nodes) with one upload and
+boundary transfers per host node. The OCR `If` subgraphs have dynamic shapes
+(`N`/`T`) and stay on the CPU. Session creation took 2.5–2.9 s with the
+driver shader cache warm.
+
 ## Reproduction
 
 Run from the project root after the [build and input preparation](../README.en.md).

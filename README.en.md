@@ -32,8 +32,9 @@ cmake --install build --prefix build/stage
 .\build\opencl_ep_probe.exe --list
 ```
 
-The MinGW plugin is `build\libonnxruntime_providers_opencl.dll`. The probe
-enumerates devices; ORT performs placement validation.
+The MinGW plugin is `build\libonnxruntime_providers_opencl.dll`. It links the
+GCC runtime statically, so no MinGW DLLs are needed next to the application.
+The probe enumerates devices; ORT performs placement validation.
 
 ## First run
 

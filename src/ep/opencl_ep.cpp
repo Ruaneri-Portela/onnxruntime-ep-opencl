@@ -1232,9 +1232,25 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           shape.push_back(static_cast<size_t>(dim));
         }
         if (self->device.resident) {
+          // ORT may hand a graph input in host memory straight to the kernel;
+          // stage it in a resident buffer for the duration of the dispatch.
+          const std::size_t bytes =
+              input_info.GetElementCount() * sizeof(float);
+          if (bytes == 0) return nullptr;
+          cl_mem input_buffer = reinterpret_cast<cl_mem>(
+              const_cast<float*>(input.GetTensorData<float>()));
+          std::unique_ptr<_cl_mem, decltype(&opencl_ep::release_resident_buffer)>
+              staged(nullptr, opencl_ep::release_resident_buffer);
+          if (!opencl_ep::is_resident_buffer(self->device, input_buffer)) {
+            staged.reset(
+                opencl_ep::allocate_resident_buffer(self->device, bytes));
+            opencl_ep::write_resident_buffer(
+                self->device, staged.get(), input.GetTensorData<float>(),
+                bytes);
+            input_buffer = staged.get();
+          }
           opencl_ep::execute_resident_transpose(
-              self->device,
-              reinterpret_cast<cl_mem>(const_cast<float*>(input.GetTensorData<float>())),
+              self->device, input_buffer,
               reinterpret_cast<cl_mem>(output.GetTensorMutableData<float>()),
               shape, self->transpose_permutation);
         } else {

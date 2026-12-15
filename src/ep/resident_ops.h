@@ -8,6 +8,28 @@
 #include <unordered_map>
 
 namespace opencl_ep {
+inline size_t tensor_element_size(ONNXTensorElementDataType type) {
+  switch (type) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
+      return 4;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
+      return 8;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
+      return 1;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
+      return 2;
+    default:
+      throw std::runtime_error("Unsupported resident tensor element type");
+  }
+}
+
 // Static, single-output kernels. Input slots refer to distinct partition inputs;
 // repeated initializers (notably initial_h and initial_c) share one slot.
 struct ResidentOp {
@@ -20,9 +42,29 @@ struct ResidentOp {
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
     if (ctx.GetOutputCount() != 1) throw std::runtime_error("Expected one live output");
     std::vector<cl_mem> args;
+    // ORT can hand host tensors to an EP kernel at graph boundaries; stage
+    // them in resident buffers for the duration of the dispatch.
+    std::vector<std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)>>
+        staged;
     for (auto slot : slots) {
       if (slot >= ctx.GetInputCount()) throw std::runtime_error("Missing resident input");
-      args.push_back(static_cast<cl_mem>(const_cast<void*>(ctx.GetInput(slot).GetTensorRawData())));
+      auto input = ctx.GetInput(slot);
+      cl_mem buffer =
+          static_cast<cl_mem>(const_cast<void*>(input.GetTensorRawData()));
+      if (!is_resident_buffer(device, buffer)) {
+        const auto info = input.GetTensorTypeAndShapeInfo();
+        const size_t bytes =
+            info.GetElementCount() * tensor_element_size(info.GetElementType());
+        std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> stage(
+            allocate_resident_buffer(device, bytes ? bytes : 1),
+            release_resident_buffer);
+        if (bytes)
+          write_resident_buffer(device, stage.get(), input.GetTensorRawData(),
+                                bytes);
+        buffer = stage.get();
+        staged.push_back(std::move(stage));
+      }
+      args.push_back(buffer);
     }
     std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> workspace(nullptr,release_resident_buffer);
     if (!prepare.empty()) {

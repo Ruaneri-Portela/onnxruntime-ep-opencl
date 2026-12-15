@@ -37,9 +37,11 @@ int main() {
       if (allocator.Alloc(&allocator, static_cast<size_t>(limit) + 1) != nullptr)
         throw std::runtime_error("Allocation exceeding device limit accepted");
       if (allocator.Info(&allocator) != nullptr ||
-          allocator.Alloc(&allocator, 0) != nullptr ||
           allocator.Reserve == nullptr)
         throw std::runtime_error("incorrect OrtAllocator callbacks");
+      Buffer empty{static_cast<cl_mem>(allocator.Alloc(&allocator, 0))};
+      if (!empty.value)
+        throw std::runtime_error("empty tensor allocation returned null");
       Buffer buffer{static_cast<cl_mem>(allocator.Alloc(&allocator, bytes))};
       if (!buffer.value) throw std::runtime_error("OrtAllocator Alloc failed");
       opencl_ep::write_resident_buffer(*device, buffer.value, input.data(), bytes);

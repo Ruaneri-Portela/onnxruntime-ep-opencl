@@ -34,6 +34,21 @@ between processes may include clock variation.
 | ABBA Release K=16 RTX and K=8 Iris | 91.57 / 191.28; 69.16 / 189.07 | Short run, high variance |
 | 20+100 protocol, K=8 | 74.05 / 171.30 | WebGPU 83.75 / 279.62; [current comparison](yolo-performance.en.md) |
 
+### Unified model in TraceCapture
+
+| Stage | RTX / Iris | Note |
+|---|---:|---|
+| OpenCL, 100 frames | 176.24 / 241.50 | p50 143.11 / 239.16; 889 nodes in the EP |
+| CPU, 100 frames | 338.42 | p50 312.67; same reference for both GPUs |
+| Detections | 613 / 613 / 613 | OpenCL RTX, OpenCL Iris and CPU match |
+
+To accept the unified graph, the runtime now allocates a minimum buffer for
+empty tensors (initial `T=0` state), stages host tensors at boundaries
+(Transpose, elementwise and resident operations), skips zero-work dispatches
+and accepts empty buffers in transfers. The plugin also links `libstdc++`,
+`libgcc` and `libwinpthread` statically, because the application's
+`LoadLibraryExW` does not search the MinGW runtime on `PATH`.
+
 ### OCR and INT8
 
 Diagnostics exposed intermediates in temporary copies of the models. A

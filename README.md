@@ -33,7 +33,9 @@ cmake --install build --prefix build/stage
 ```
 
 O plugin gerado pelo MinGW é `build\libonnxruntime_providers_opencl.dll`.
-O probe enumera dispositivos; a validação de placement é feita pelo ORT.
+Ele é linkado estaticamente contra o runtime do GCC, então não exige DLLs do
+MinGW ao lado da aplicação. O probe enumera dispositivos; a validação de
+placement é feita pelo ORT.
 
 ## Primeira execução
 

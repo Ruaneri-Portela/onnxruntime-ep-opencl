@@ -81,6 +81,9 @@ void execute_resident_add(const DeviceInfo& device, cl_mem lhs, cl_mem rhs,
 void execute_resident_elementwise(const DeviceInfo& device, ElementwiseOp op,
                                   cl_mem lhs, cl_mem rhs, cl_mem output,
                                   std::size_t element_count);
+// True when buffer is a live allocation owned by this device's cached runtime.
+bool is_resident_buffer(const DeviceInfo& device, cl_mem buffer);
+
 void release_resident_buffer(cl_mem buffer) noexcept;
 ConvProfileStats get_conv_profile_stats(uint32_t vendor_id);
 DeviceProfileStats get_device_profile_stats(uint32_t vendor_id);

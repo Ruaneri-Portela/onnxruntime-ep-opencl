@@ -19,7 +19,9 @@ struct ResidentAllocator final : OrtAllocator {
   }
 
   static void* ORT_API_CALL allocate(OrtAllocator* base, size_t size) noexcept {
-    if (size == 0) return nullptr;
+    // ORT expects a valid handle even for empty tensors, while
+    // clCreateBuffer rejects a zero size.
+    if (size == 0) size = 1;
     try {
       return allocate_resident_buffer(
           static_cast<ResidentAllocator*>(base)->device, size);

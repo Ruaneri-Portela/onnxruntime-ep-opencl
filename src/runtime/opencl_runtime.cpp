@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -389,6 +390,13 @@ cl_int profiled_kernel(CachedDeviceRuntime& runtime, cl_kernel kernel,
                        const std::size_t* local, cl_uint wait_count,
                        const cl_event* wait_list, cl_event* event_out) {
   cl_event event = nullptr;
+  // An empty tensor needs no work; a zero global size is an invalid enqueue.
+  for (cl_uint dimension = 0; dimension < dimensions; ++dimension) {
+    if (global[dimension] == 0) {
+      if (event_out) *event_out = nullptr;
+      return CL_SUCCESS;
+    }
+  }
   const auto start = std::chrono::steady_clock::now();
   if (!runtime.profiling_enabled) {
     if (event_out) *event_out = nullptr;
@@ -421,6 +429,25 @@ cl_int profiled_kernel(CachedDeviceRuntime& runtime, cl_kernel kernel,
 struct RuntimeCache {
   std::mutex mutex;
   std::unordered_map<cl_device_id, std::unique_ptr<CachedDeviceRuntime>> devices;
+
+  ~RuntimeCache() {
+    const char* setting = std::getenv("OPENCL_EP_PROFILE_PRINT");
+    if (!setting || std::string(setting) != "1") return;
+    for (const auto& entry : devices) {
+      const auto& device = *entry.second;
+      const auto& p = device.profile;
+      std::fprintf(
+          stderr,
+          "OpenCL profile vendor=0x%x writes=%llu kernels=%llu reads=%llu "
+          "kernel_device_ms=%.3f submit_host_ms=%.3f upload_host_ms=%.3f "
+          "download_host_ms=%.3f\n",
+          device.vendor_id, static_cast<unsigned long long>(p.write_calls),
+          static_cast<unsigned long long>(p.kernel_calls),
+          static_cast<unsigned long long>(p.read_calls),
+          p.kernel_device_ns / 1e6, p.kernel_submit_host_ns / 1e6,
+          p.upload_host_ns / 1e6, p.download_host_ns / 1e6);
+    }
+  }
 
   CachedDeviceRuntime& for_device(const DeviceInfo& device) {
     const auto found = devices.find(device.device);
@@ -579,8 +606,8 @@ cl_mem allocate_resident_buffer(const DeviceInfo& device, std::size_t bytes) {
 namespace {
 void validate_resident_buffer(const CachedDeviceRuntime& runtime, cl_mem buffer,
                               const void* host, std::size_t bytes) {
-  if (buffer == nullptr || host == nullptr || bytes == 0 ||
-      !runtime.resident_sizes.count(buffer))
+  if (buffer == nullptr || !runtime.resident_sizes.count(buffer) ||
+      (host == nullptr && bytes != 0))
     throw std::invalid_argument("Invalid resident buffer transfer");
   cl_context context = nullptr;
   std::size_t capacity = 0;
@@ -697,6 +724,15 @@ void execute_resident_elementwise(const DeviceInfo& device, ElementwiseOp op,
   if (error != CL_SUCCESS)
     throw std::runtime_error("OpenCL resident Add enqueue failed: " +
                              std::to_string(error));
+}
+
+bool is_resident_buffer(const DeviceInfo& device, cl_mem buffer) {
+  if (!buffer) return false;
+  auto& cache = runtime_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  const auto found = cache.devices.find(device.device);
+  return found != cache.devices.end() &&
+         found->second->resident_sizes.count(buffer) != 0;
 }
 
 void release_resident_buffer(cl_mem buffer) noexcept {
@@ -1033,9 +1069,28 @@ void execute_elementwise(const DeviceInfo& device, ElementwiseOp op,
   };
   if (status == CL_SUCCESS)
     kernel = runtime.kernel_for(program, source, "elt", &status);
-  if (status == CL_SUCCESS) a = runtime.tensor_buffer(device, lhs, lhs_bytes, &status);
-  if (status == CL_SUCCESS) b = runtime.tensor_buffer(device, rhs, rhs_bytes, &status);
-  if (status == CL_SUCCESS) c = runtime.tensor_buffer(device, output, output_bytes, &status);
+  // In resident mode ORT may hand host tensors to the kernel at graph
+  // boundaries; stage them into pooled buffers that cleanup() recycles.
+  const auto load = [&](const float* data, std::size_t bytes, cl_mem* target) {
+    if (!device.resident) {
+      *target = runtime.acquire_buffer(bytes, &status);
+      return;
+    }
+    auto handle = static_cast<cl_mem>(const_cast<void*>(
+        static_cast<const void*>(data)));
+    const auto found = runtime.resident_sizes.find(handle);
+    if (found != runtime.resident_sizes.end() && found->second >= bytes) {
+      *target = handle;
+      return;
+    }
+    *target = runtime.acquire_buffer(bytes, &status);
+    if (status == CL_SUCCESS)
+      status = clEnqueueWriteBuffer(runtime.queue, *target, CL_TRUE, 0, bytes,
+                                    data, 0, nullptr, nullptr);
+  };
+  if (status == CL_SUCCESS) load(lhs, lhs_bytes, &a);
+  if (status == CL_SUCCESS) load(rhs, rhs_bytes, &b);
+  if (status == CL_SUCCESS) load(output, output_bytes, &c);
   if (status != CL_SUCCESS || !kernel || !a || !b || !c) {
     cleanup();
     throw std::runtime_error("OpenCL Add: program or buffer creation failed");
@@ -1757,6 +1812,7 @@ static void execute_transpose_impl(const DeviceInfo& device, const void* input,
       output_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
     throw std::invalid_argument("OpenCL Transpose tensor is too large");
   }
+  if (output_count == 0) return;
   std::ostringstream source;
   source << "__kernel void transpose_tensor(__global const float* x,"
             "__global float* y,uint total){size_t gid=get_global_id(0);"
@@ -1785,7 +1841,12 @@ static void execute_transpose_impl(const DeviceInfo& device, const void* input,
     try {
       if (!runtime.resident_sizes.count(input_buffer) ||
           !runtime.resident_sizes.count(output_buffer))
-        throw std::invalid_argument("Unknown resident Transpose allocation");
+        throw std::invalid_argument(
+            "Unknown resident Transpose allocation: bytes=" +
+            std::to_string(bytes) + " inputs_known=" +
+            std::to_string(runtime.resident_sizes.count(input_buffer)) +
+            " outputs_known=" +
+            std::to_string(runtime.resident_sizes.count(output_buffer)));
       validate_resident_buffer(runtime, input_buffer, input, bytes);
       validate_resident_buffer(runtime, output_buffer, output, bytes);
       if (input_buffer == output_buffer)

@@ -48,6 +48,21 @@ is not part of this suite.
   sequence output. Input projections are computed in parallel and recurrent
   weights are repacked on the GPU.
 
+## Unified (TraceCapture)
+
+`ocr_onnx/container_ocr_tracker_if.onnx` is a single YOLO + tracking + OCR
+graph with recurrent state. Opset 18, 14 inputs and 31 outputs. The main
+graph has 1,488 nodes: Conv 161, Mul 159, Unsqueeze 148, Gather 125,
+Concat 86, And 82, Add 59, Where 55, Equal 51, Slice 43, Cast 40, Sub 37,
+Greater 28, Max 26, Identity 26, among others. The two `If` subgraphs (OCR
+branch) have 1,162 nodes each, including Gemm 106, MatMul 82, Conv 37,
+LSTM 2 and GridSample 1.
+
+The EP claims 889 nodes of the main graph. `H`/`W` must be fixed through
+`MISA_UNIFIED_IMAGE_HW=HxW`; otherwise the runtime letterbox computation
+leaves every shape symbolic. The `If` subgraphs use dynamic crop batches and
+stay on the CPU.
+
 ## Quantization
 
 The INT8 files use QuantizeLinear and DequantizeLinear. The EP fuses

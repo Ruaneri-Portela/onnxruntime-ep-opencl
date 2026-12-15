@@ -30,6 +30,11 @@ target_include_directories(onnxruntime_providers_opencl PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${ONNXRUNTIME_ROOT}/include")
 target_link_libraries(onnxruntime_providers_opencl PRIVATE opencl_ep_runtime)
+# Keep the plugin self-contained when loaded by an MSVC application: no
+# libstdc++/libgcc/libwinpthread DLLs are searched on PATH by LoadLibraryEx.
+if(MINGW)
+  target_link_options(onnxruntime_providers_opencl PRIVATE -static)
+endif()
 target_compile_options(onnxruntime_providers_opencl PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>)
 set_target_properties(onnxruntime_providers_opencl PROPERTIES

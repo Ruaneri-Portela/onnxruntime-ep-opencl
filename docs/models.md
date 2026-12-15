@@ -47,6 +47,21 @@ não faz parte desta bateria.
   saída de sequência. As projeções de entrada são calculadas em paralelo e os
   pesos recorrentes são reorganizados na GPU.
 
+## Unificado (TraceCapture)
+
+`ocr_onnx/container_ocr_tracker_if.onnx` é um grafo único YOLO + tracking +
+OCR, com estado recorrente. Opset 18, 14 entradas e 31 saídas. O grafo
+principal tem 1.488 nós: Conv 161, Mul 159, Unsqueeze 148, Gather 125,
+Concat 86, And 82, Add 59, Where 55, Equal 51, Slice 43, Cast 40, Sub 37,
+Greater 28, Max 26, Identity 26, entre outros. Os dois subgrafos `If`
+(ramo de OCR) têm 1.162 nós cada, incluindo Gemm 106, MatMul 82, Conv 37,
+LSTM 2 e GridSample 1.
+
+O EP reivindica 889 nós do grafo principal. `H`/`W` precisam ser fixados por
+`MISA_UNIFIED_IMAGE_HW=HxW`; sem isso o letterbox calculado em runtime deixa
+todas as formas simbólicas. Os subgrafos `If` usam lotes dinâmicos de crops e
+ficam na CPU.
+
 ## Quantização
 
 Os arquivos INT8 usam QuantizeLinear e DequantizeLinear. O EP funde pares
