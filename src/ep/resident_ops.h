@@ -33,6 +33,29 @@ inline size_t tensor_element_size(ONNXTensorElementDataType type) {
   }
 }
 
+// ONNX multidirectional broadcasting: 1 expands to the other dimension,
+ // including zero. A zero dimension is never expanded to a positive size.
+inline int64_t broadcast_dimension(int64_t a, int64_t b, const char* error) {
+  if (a < 0 || b < 0 || (a != b && a != 1 && b != 1))
+    throw std::runtime_error(error);
+  return a == 1 ? b : a;
+}
+
+inline size_t checked_shape_elements(const std::vector<int64_t>& shape,
+                                     const char* error) {
+  if (std::any_of(shape.begin(), shape.end(), [](int64_t d) { return d < 0; }))
+    throw std::runtime_error(error);
+  if (std::find(shape.begin(), shape.end(), int64_t{0}) != shape.end())
+    return 0;
+  size_t count = 1;
+  for (auto d : shape) {
+    if (static_cast<uint64_t>(d) > std::numeric_limits<size_t>::max() / count)
+      throw std::runtime_error(error);
+    count *= static_cast<size_t>(d);
+  }
+  return count;
+}
+
 // Input slots refer to logical ONNX operands. The compiled partition may
 // deduplicate/reorder those operands; input_map binds names to context slots.
 // Standalone runtime-generated plans without a map use context indices.
@@ -1168,17 +1191,15 @@ struct ResidentOp {
                 rd.begin() + rank - rhs_shape.size());
       std::vector<size_t> cs(rank, 1), ls(rank, 1), rs(rank, 1);
       output_shape.resize(rank);
-      dispatch_size = 1;
       for (size_t axis = 0; axis < rank; ++axis) {
-        const auto dim = std::max({cd[axis], ld[axis], rd[axis]});
-        if ((cd[axis] != 1 && cd[axis] != dim) ||
-            (ld[axis] != 1 && ld[axis] != dim) ||
-            (rd[axis] != 1 && rd[axis] != dim) || dim <= 0 ||
-            dispatch_size > std::numeric_limits<size_t>::max() /
-                                static_cast<size_t>(dim))
-          throw std::runtime_error("Dynamic Where inputs are not broadcastable");
-        output_shape[axis] = dim;
-        dispatch_size *= static_cast<size_t>(dim);
+        const char* error = "Dynamic Where inputs are not broadcastable";
+        output_shape[axis] = broadcast_dimension(
+            broadcast_dimension(cd[axis], ld[axis], error), rd[axis], error);
+      }
+      dispatch_size = checked_shape_elements(output_shape, "Dynamic Where output size overflow");
+      if (dispatch_size == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
       }
       for (size_t axis = rank; axis > 1; --axis) {
         const auto prev = axis - 2;
@@ -1294,6 +1315,10 @@ struct ResidentOp {
       if (axis < 0) axis += static_cast<int>(input_shape.size());
       if (axis < 0 || axis >= static_cast<int>(input_shape.size()))
         throw std::runtime_error("Dynamic Softmax axis out of range");
+      if (checked_shape_elements(input_shape, "Dynamic Softmax tensor size overflow") == 0) {
+        (void)ctx.GetOutput(0, input_shape);
+        return;
+      }
       size_t outer = 1, inner = 1;
       for (int dim = 0; dim < axis; ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
@@ -1456,7 +1481,13 @@ struct ResidentOp {
           throw std::runtime_error("Dynamic Concat axis length overflow");
         axis_length += static_cast<size_t>(in_shape[concat_axis]);
       }
+      if (axis_length > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        throw std::runtime_error("Dynamic Concat axis length overflow");
       output_shape[concat_axis] = static_cast<int64_t>(axis_length);
+      if (checked_shape_elements(output_shape, "Dynamic Concat output size overflow") == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
+      }
       size_t outer = 1, inner = 1;
       for (int dim = 0; dim < concat_axis; ++dim) {
         const auto size = static_cast<size_t>(output_shape[dim]);
@@ -1544,18 +1575,17 @@ struct ResidentOp {
                   dims[t].begin() + rank - shapes[t].size());
       std::vector<std::vector<size_t>> strides(3, std::vector<size_t>(rank, 1));
       output_shape.resize(rank);
-      dispatch_size = 1;
       for (size_t axis = 0; axis < rank; ++axis) {
         const auto dim = dims[0][axis];
-        if ((dims[1][axis] != 1 && dims[1][axis] != dim) ||
+        if (dim < 0 || (dims[1][axis] != 1 && dims[1][axis] != dim) ||
             (dims[2][axis] != 1 && dims[2][axis] != dim))
           throw std::runtime_error("Dynamic Clip bounds are not broadcastable");
-        if (dim <= 0 || dispatch_size >
-                            std::numeric_limits<size_t>::max() /
-                                static_cast<size_t>(dim))
-          throw std::runtime_error("Dynamic Clip output size overflow");
         output_shape[axis] = dim;
-        dispatch_size *= static_cast<size_t>(dim);
+      }
+      dispatch_size = checked_shape_elements(output_shape, "Dynamic Clip output size overflow");
+      if (dispatch_size == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
       }
       for (size_t t = 0; t < dims.size(); ++t)
         for (size_t axis = rank; axis > 1; --axis)
@@ -1609,17 +1639,13 @@ struct ResidentOp {
                 rhs_dims.begin() + rank - rhs_shape.size());
       std::vector<size_t> lhs_strides(rank, 1), rhs_strides(rank, 1);
       output_shape.resize(rank);
-      dispatch_size = 1;
-      for (size_t axis = 0; axis < rank; ++axis) {
-        if (lhs_dims[axis] != rhs_dims[axis] &&
-            lhs_dims[axis] != 1 && rhs_dims[axis] != 1)
-          throw std::runtime_error("Dynamic binary inputs are not broadcastable");
-        output_shape[axis] = std::max(lhs_dims[axis], rhs_dims[axis]);
-        const auto dim = static_cast<size_t>(output_shape[axis]);
-        if (dim == 0 || dispatch_size >
-                            std::numeric_limits<size_t>::max() / dim)
-          throw std::runtime_error("Dynamic binary output size overflow");
-        dispatch_size *= dim;
+      for (size_t axis = 0; axis < rank; ++axis)
+        output_shape[axis] = broadcast_dimension(lhs_dims[axis], rhs_dims[axis],
+            "Dynamic binary inputs are not broadcastable");
+      dispatch_size = checked_shape_elements(output_shape, "Dynamic binary output size overflow");
+      if (dispatch_size == 0) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
       }
       for (size_t axis = rank; axis > 1; --axis) {
         const auto prev = axis - 2;
@@ -1786,6 +1812,8 @@ struct ResidentOp {
       return;
     }
     auto output = ctx.GetOutput(0, output_shape);
+    if (dispatch_size == 0 && output.GetTensorTypeAndShapeInfo().GetElementCount() == 0)
+      return;
     void* output_data = output.GetTensorMutableRawData();
     cl_mem output_buffer = static_cast<cl_mem>(output_data);
     std::unique_ptr<_cl_mem, decltype(&release_resident_buffer)> staged_output(
