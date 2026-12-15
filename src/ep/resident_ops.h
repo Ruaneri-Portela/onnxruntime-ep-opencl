@@ -285,7 +285,7 @@ struct ResidentOp {
       if (output_shape[0] != input_shape[0] ||
           output_shape[1] != input_shape[1] ||
           std::any_of(output_shape.begin(), output_shape.end(),
-                      [](int64_t dim) { return dim <= 0; }))
+                      [](int64_t dim) { return dim < 0; }))
         throw std::runtime_error("Dynamic linear Resize output shape invalid");
       dispatch_size = 1;
       for (const auto dim : output_shape) {
@@ -719,12 +719,12 @@ struct ResidentOp {
           : (width + pw0 + pw1 - extent_w) / sw + 1;
       if (maxpool_ceil_mode && (out_h - 1) * sh >= height + ph0) --out_h;
       if (maxpool_ceil_mode && (out_w - 1) * sw >= width + pw0) --out_w;
-      if (out_h <= 0 || out_w <= 0)
-        throw std::runtime_error("Dynamic MaxPool has empty spatial output");
+      if (out_h < 0 || out_w < 0)
+        throw std::runtime_error("Dynamic MaxPool has negative spatial output");
       output_shape = {input_shape[0], input_shape[1], out_h, out_w};
       dispatch_size = 1;
       for (const auto dim : output_shape) {
-        if (dim <= 0 || dispatch_size >
+        if (dim != 0 && dispatch_size >
                             std::numeric_limits<size_t>::max() /
                                 static_cast<size_t>(dim))
           throw std::runtime_error("Dynamic MaxPool output size overflow");
@@ -1120,8 +1120,9 @@ struct ResidentOp {
       output_shape.insert(output_shape.begin() + axis, onehot_depth);
       size_t elements = 1;
       for (const auto dim : output_shape) {
-        if (dim <= 0 || elements > std::numeric_limits<size_t>::max() /
-                                      static_cast<size_t>(dim))
+        if (dim < 0 || (dim != 0 &&
+                        elements > std::numeric_limits<size_t>::max() /
+                                       static_cast<size_t>(dim)))
           throw std::runtime_error("Dynamic OneHot output size overflow");
         elements *= static_cast<size_t>(dim);
       }
@@ -1226,28 +1227,28 @@ struct ResidentOp {
       const auto axis_size = static_cast<size_t>(data_shape[axis]);
       for (int dim = 0; dim < axis; ++dim) {
         const auto size = static_cast<size_t>(data_shape[dim]);
-        if (size == 0 || outer > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && outer > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Gather outer size overflow");
         outer *= size;
       }
       for (size_t dim = static_cast<size_t>(axis) + 1; dim < rank; ++dim) {
         const auto size = static_cast<size_t>(data_shape[dim]);
-        if (size == 0 || inner > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && inner > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Gather inner size overflow");
         inner *= size;
       }
       size_t indices_count = 1;
       for (const auto dim : indices_shape) {
         const auto size = static_cast<size_t>(dim);
-        if (size == 0 || indices_count >
+        if (size != 0 && indices_count >
                              std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Gather indices size overflow");
         indices_count *= size;
       }
-      if (axis_size == 0 || outer >
-              std::numeric_limits<size_t>::max() / indices_count ||
-          outer * indices_count >
-              std::numeric_limits<size_t>::max() / inner)
+      if ((indices_count != 0 && outer >
+               std::numeric_limits<size_t>::max() / indices_count) ||
+          (inner != 0 && outer * indices_count >
+               std::numeric_limits<size_t>::max() / inner))
         throw std::runtime_error("Dynamic Gather output size overflow");
       output_shape.assign(data_shape.begin(), data_shape.begin() + axis);
       output_shape.insert(output_shape.end(), indices_shape.begin(),
@@ -1285,13 +1286,13 @@ struct ResidentOp {
       size_t outer = 1, inner = 1;
       for (int dim = 0; dim < axis; ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
-        if (size == 0 || outer > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && outer > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Softmax outer size overflow");
         outer *= size;
       }
       for (size_t dim = static_cast<size_t>(axis); dim < input_shape.size(); ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
-        if (size == 0 || inner > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && inner > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Softmax inner size overflow");
         inner *= size;
       }
@@ -1324,13 +1325,13 @@ struct ResidentOp {
       const auto axis_size = static_cast<size_t>(input_shape[axis]);
       for (int dim = 0; dim < axis; ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
-        if (size == 0 || outer > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && outer > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic ArgMax outer size overflow");
         outer *= size;
       }
       for (size_t dim = static_cast<size_t>(axis) + 1; dim < rank; ++dim) {
         const auto size = static_cast<size_t>(input_shape[dim]);
-        if (size == 0 || inner > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && inner > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic ArgMax inner size overflow");
         inner *= size;
       }
@@ -1448,13 +1449,13 @@ struct ResidentOp {
       size_t outer = 1, inner = 1;
       for (int dim = 0; dim < concat_axis; ++dim) {
         const auto size = static_cast<size_t>(output_shape[dim]);
-        if (size == 0 || outer > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && outer > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Concat outer size overflow");
         outer *= size;
       }
       for (size_t dim = static_cast<size_t>(concat_axis) + 1; dim < rank; ++dim) {
         const auto size = static_cast<size_t>(output_shape[dim]);
-        if (size == 0 || inner > std::numeric_limits<size_t>::max() / size)
+        if (size != 0 && inner > std::numeric_limits<size_t>::max() / size)
           throw std::runtime_error("Dynamic Concat inner size overflow");
         inner *= size;
       }
@@ -1538,7 +1539,7 @@ struct ResidentOp {
         if ((dims[1][axis] != 1 && dims[1][axis] != dim) ||
             (dims[2][axis] != 1 && dims[2][axis] != dim))
           throw std::runtime_error("Dynamic Clip bounds are not broadcastable");
-        if (dim <= 0 || dispatch_size >
+        if (dim != 0 && dispatch_size >
                             std::numeric_limits<size_t>::max() /
                                 static_cast<size_t>(dim))
           throw std::runtime_error("Dynamic Clip output size overflow");
@@ -1604,7 +1605,7 @@ struct ResidentOp {
           throw std::runtime_error("Dynamic binary inputs are not broadcastable");
         output_shape[axis] = std::max(lhs_dims[axis], rhs_dims[axis]);
         const auto dim = static_cast<size_t>(output_shape[axis]);
-        if (dim == 0 || dispatch_size >
+        if (dim != 0 && dispatch_size >
                             std::numeric_limits<size_t>::max() / dim)
           throw std::runtime_error("Dynamic binary output size overflow");
         dispatch_size *= dim;
