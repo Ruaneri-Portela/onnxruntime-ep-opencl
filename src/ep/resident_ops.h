@@ -1223,6 +1223,23 @@ struct ResidentOp {
       if (axis < 0) axis += static_cast<int>(rank);
       if (rank == 0 || axis < 0 || axis >= static_cast<int>(rank))
         throw std::runtime_error("Dynamic Gather axis out of range");
+      const auto negative_dim = [](int64_t d) { return d < 0; };
+      if (std::any_of(data_shape.begin(), data_shape.end(), negative_dim) ||
+          std::any_of(indices_shape.begin(), indices_shape.end(), negative_dim))
+        throw std::runtime_error("Dynamic Gather unresolved runtime dimension");
+      output_shape.assign(data_shape.begin(), data_shape.begin() + axis);
+      output_shape.insert(output_shape.end(), indices_shape.begin(),
+                          indices_shape.end());
+      output_shape.insert(output_shape.end(), data_shape.begin() + axis + 1,
+                          data_shape.end());
+      // Empty outputs are valid: avoid dispatch and zero divisors in JIT.
+      if (std::find(output_shape.begin(), output_shape.end(), int64_t{0}) !=
+          output_shape.end()) {
+        (void)ctx.GetOutput(0, output_shape);
+        return;
+      }
+      if (data_shape[axis] == 0)
+        throw std::runtime_error("Dynamic Gather cannot index an empty axis");
       size_t outer = 1, inner = 1;
       const auto axis_size = static_cast<size_t>(data_shape[axis]);
       for (int dim = 0; dim < axis; ++dim) {
@@ -1250,11 +1267,6 @@ struct ResidentOp {
           (inner != 0 && outer * indices_count >
                std::numeric_limits<size_t>::max() / inner))
         throw std::runtime_error("Dynamic Gather output size overflow");
-      output_shape.assign(data_shape.begin(), data_shape.begin() + axis);
-      output_shape.insert(output_shape.end(), indices_shape.begin(),
-                          indices_shape.end());
-      output_shape.insert(output_shape.end(), data_shape.begin() + axis + 1,
-                          data_shape.end());
       const auto output_elements = outer * indices_count * inner;
       const auto element_size = tensor_element_size(data_info.GetElementType());
       if (output_elements > std::numeric_limits<size_t>::max() / element_size)

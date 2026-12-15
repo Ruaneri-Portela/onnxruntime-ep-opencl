@@ -43,3 +43,28 @@ write("dynamic_conv_bias", helper.make_node("Conv", ["x", "weight", "bias"], ["y
 write("dynamic_conv_no_bias", helper.make_node("Conv", ["x", "weight"], ["y"],
       name="dynamic_conv_no_bias"), ["runtime_batch", 1, 2, 2], [weight], dynamic_x)
 (args.output / "input_batch2.f32").write_bytes(struct.pack("<8f", -2.0, 0.5, 3.0, 4.0, 1.0, -1.0, 2.0, 0.0))
+
+# Gather must preserve zero-sized output dimensions without launching a kernel.
+def gather_case(name, data_shape, axis, idx, idx_shape, output_shape, empty_axis=None):
+    data = "x"
+    nodes = []
+    initializers = []
+    if empty_axis is not None:
+        data = "empty"
+        for key, values in (("starts", [0]), ("ends", [0]), ("axes", [empty_axis])):
+            initializers.append(helper.make_tensor(key, TensorProto.INT64, [1], values))
+        nodes.append(helper.make_node("Slice", ["x", "starts", "ends", "axes"], [data]))
+    initializers.append(helper.make_tensor("indices", TensorProto.INT64, idx_shape, idx))
+    nodes.append(helper.make_node("Gather", [data, "indices"], ["y"], axis=axis, name=name))
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, output_shape)
+    info = [helper.make_tensor_value_info(data, TensorProto.FLOAT, data_shape)] if empty_axis is not None else []
+    graph = helper.make_graph(nodes, name, [x], [y], initializers, value_info=info)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+    checker.check_model(model)
+    save(model, args.output / (name + ".onnx"))
+
+gather_case("gather_empty_outer", [0, 1, 2, 2], 2, [0], [1], [0, 1, 1, 2], 0)
+gather_case("gather_empty_inner", [1, 1, 2, 0], 2, [0], [1], [1, 1, 1, 0], 3)
+gather_case("gather_empty_indices", shape, 2, [], [0], [1, 1, 0, 2])
+gather_case("gather_empty_axis_and_indices", [1, 1, 0, 2], 2, [], [0], [1, 1, 0, 2], 2)
+gather_case("gather_nonempty", shape, -2, [-1, 0], [2], shape)
