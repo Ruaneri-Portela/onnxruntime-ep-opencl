@@ -54,7 +54,9 @@ inline void dump_debug_tensor(const DeviceInfo& device, const void* data,
   } else {
     std::memcpy(bytes.data(), data, tensor_bytes);
   }
-  std::ofstream file(std::string(dir) + "/" + name + ".bin",
+  std::string file_name(name);
+  std::replace(file_name.begin(), file_name.end(), '/', '_');
+  std::ofstream file(std::string(dir) + "/" + file_name + ".bin",
                     std::ios::binary | std::ios::trunc);
   file.write(reinterpret_cast<const char*>(bytes.data()),
              static_cast<std::streamsize>(tensor_bytes));
@@ -2035,10 +2037,18 @@ inline ResidentOp make_gridsample_op(std::size_t n) {
 
 // Gemm/MatMul kernel shared by the static capability path and the
 // runtime JIT used for dynamic shapes. Slots are [x, w, (b)].
-inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
-                               bool bias) {
+inline ResidentOp make_gemm_op(bool trans, std::size_t rows, std::size_t N,
+                               std::size_t K, bool bias,
+                               std::size_t batch = 1,
+                               bool weight_batched = false) {
   ResidentOp plan;
-  if (N == 0 || K == 0 || K > static_cast<std::size_t>(INT32_MAX) / N)
+  if (batch == 0 || rows == 0 || N == 0 || K == 0 ||
+      batch > std::numeric_limits<std::size_t>::max() / rows ||
+      batch * rows > std::numeric_limits<uint32_t>::max() / N ||
+      batch * rows * K > std::numeric_limits<uint32_t>::max() ||
+      K > std::numeric_limits<uint32_t>::max() / N ||
+      (weight_batched &&
+       batch * K * N > std::numeric_limits<uint32_t>::max()))
     return plan;
   plan.slots = {0, 1};
   std::string args = "__global const float* x,__global const float* w,";
@@ -2047,8 +2057,13 @@ inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
     plan.slots.push_back(2);
   }
   std::ostringstream body;
-  body << "uint N=" << N << ",K=" << K << ",r=i/N,c=i%N;float s=0;";
+  body << "uint N=" << N << ",K=" << K << ",M=" << rows
+       << ",MN=" << rows * N
+       << ",i0=i%MN,bi=i/MN,r=i0/N,c=i0%N;float s=0;";
   if (bias) body << "s=b[c];";
+  const std::string w_index = weight_batched
+      ? (trans ? "(bi*N+c)*K+j" : "(bi*K+j)*N+c")
+      : (trans ? "c*K+j" : "j*N+c");
   const char* vector_setting = std::getenv("OPENCL_EP_GEMM_VEC");
   const bool vector_loads =
       trans && K % 4 == 0 &&
@@ -2056,13 +2071,14 @@ inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
   if (vector_loads) {
     // Same FMA order as the scalar loop, with float4 loads.
     body << "for(uint k=0;k<K;k+=256){float part=0.f;uint e=min(K,k+256u);"
-            "for(uint j=k;j<e;j+=4){float4 a4=vload4(0,x+r*K+j),w4=vload4(0,w+c*K+j);"
+            "for(uint j=k;j<e;j+=4){float4 a4=vload4(0,x+(bi*M+r)*K+j),"
+            "w4=vload4(0,w+" << w_index << ");"
             "part=fma(a4.s0,w4.s0,part);part=fma(a4.s1,w4.s1,part);"
             "part=fma(a4.s2,w4.s2,part);part=fma(a4.s3,w4.s3,part);}s+=part;}y[i]=s;";
   } else {
     body << "for(uint k=0;k<K;k+=256){float part=0.f;"
-            "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
-         << (trans ? "c*K+j" : "j*N+c") << "],part);s+=part;}y[i]=s;";
+            "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[(bi*M+r)*K+j],w["
+         << w_index << "],part);s+=part;}y[i]=s;";
   }
   plan.source = "__kernel void apply(" + args + "__global float* y){" +
                 "uint i=get_global_id(0);" + body.str() + "}";
@@ -3004,8 +3020,9 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     if (w.back()!=(trans?K:N) || w[w.size()-2]!=(trans?N:K) ||
         K>INT32_MAX/N || plan.shape[plan.shape.size()-2]!=x[x.size()-2]) return {};
     if (bias && (in[2]==nullptr || shape(in[2])!=Shape{N} || type(in[2])!=fp)) return {};
-    auto gemm_plan = make_gemm_op(trans, static_cast<std::size_t>(N),
-                                  static_cast<std::size_t>(K), bias);
+    auto gemm_plan = make_gemm_op(
+        trans, static_cast<std::size_t>(plan.shape[plan.shape.size() - 2]),
+        static_cast<std::size_t>(N), static_cast<std::size_t>(K), bias);
     if (gemm_plan.source.empty()) return {};
     plan.source = std::move(gemm_plan.source);
     plan.slots = std::move(gemm_plan.slots);

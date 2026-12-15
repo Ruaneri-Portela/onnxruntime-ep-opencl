@@ -1254,18 +1254,20 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
     const auto x_shape = x_info.GetShape();
     const auto w_shape = w_info.GetShape();
     const auto matrix = [](const std::vector<int64_t>& s) {
-      return s.size() == 2 || (s.size() == 3 && s[0] == 1);
+      return s.size() == 2 || s.size() == 3;
     };
     if (!matrix(x_shape) || !matrix(w_shape))
       return status(api, ORT_INVALID_ARGUMENT,
                     "OpenCL dynamic Gemm requires matrix inputs");
     const int64_t rows = x_shape[x_shape.size() - 2];
     const int64_t depth = x_shape.back();
-    // A 3D [1, M, K] input keeps its batch dimension in the output.
+    // A 3D input keeps its (possibly larger than 1) batch dimension.
     const bool batch_rank = x_shape.size() == 3;
+    const int64_t batch = batch_rank ? x_shape[0] : 1;
     const int64_t columns =
         gemm_trans ? w_shape[w_shape.size() - 2] : w_shape.back();
-    if (rows <= 0 || depth <= 0 || columns <= 0 ||
+    if (rows <= 0 || depth <= 0 || columns <= 0 || batch <= 0 ||
+        (w_shape.size() == 3 && w_shape[0] != batch) ||
         w_shape.back() != (gemm_trans ? depth : columns) ||
         w_shape[w_shape.size() - 2] != (gemm_trans ? columns : depth))
       return status(api, ORT_INVALID_ARGUMENT,
@@ -1278,7 +1280,8 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         return status(api, ORT_INVALID_ARGUMENT,
                       "OpenCL dynamic Gemm bias mismatch");
     }
-    const std::string key = std::to_string(rows) + "x" +
+    const std::string key = std::to_string(batch) + "x" +
+                            std::to_string(rows) + "x" +
                             std::to_string(columns) + "x" +
                             std::to_string(depth) + (gemm_bias ? "b" : "");
     opencl_ep::ResidentOp plan;
@@ -1286,17 +1289,20 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
       std::lock_guard<std::mutex> lock(dynamic_mutex);
       auto found = dynamic_plans.find(key);
       if (found == dynamic_plans.end()) {
-        plan = opencl_ep::make_gemm_op(gemm_trans,
-                                       static_cast<std::size_t>(columns),
-                                       static_cast<std::size_t>(depth),
-                                       gemm_bias);
+        plan = opencl_ep::make_gemm_op(
+            gemm_trans, static_cast<std::size_t>(rows),
+            static_cast<std::size_t>(columns),
+            static_cast<std::size_t>(depth), gemm_bias,
+            static_cast<std::size_t>(batch), w_shape.size() == 3);
         if (plan.source.empty())
           return status(api, ORT_INVALID_ARGUMENT,
                         "OpenCL dynamic Gemm is unsupported");
-        plan.shape = batch_rank ? std::vector<int64_t>{1, rows, columns}
-                                : std::vector<int64_t>{rows, columns};
-        plan.global =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns);
+        plan.shape = batch_rank
+            ? std::vector<int64_t>{batch, rows, columns}
+            : std::vector<int64_t>{rows, columns};
+        plan.global = static_cast<std::size_t>(batch) *
+                      static_cast<std::size_t>(rows) *
+                      static_cast<std::size_t>(columns);
         plan.slots = gemm_slots;
         found = dynamic_plans.emplace(key, std::move(plan)).first;
       }
