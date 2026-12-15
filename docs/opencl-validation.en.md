@@ -84,6 +84,27 @@ end of the video starting from second 10. The split pipeline measured 30
 frames. `ocr_ms` is null in both cases because there were no crops (zero
 detections).
 
+## Numerical correctness: resident vs staged
+
+On the same frame (`best.onnx`, 640x640 letterboxed input):
+
+| Mode | Detections | Crops | Max diff vs CPU |
+|---|---:|---:|---:|
+| Non-resident (staged) | 9 | 22 | - (identical detections) |
+| Resident (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 630.7 on `output0` |
+
+Investigation of resident mode so far, with evidence:
+
+- Single-output models match the CPU (diff ≤ 6e-5 on probed tensors).
+- Models with two or more outputs diverge (`cat_34` + `cat_35` together
+  fail; each one alone is correct).
+- Ruled out: graph optimizations (fails with `ORT_DISABLE_ALL` too),
+  input/output aliasing (0 occurrences), async race (forcing `clFinish`
+  does not change the result), memory pattern on/off, and double use of
+  pooled buffers (345 allocations for 345 releases).
+- The root cause is still open; resident mode must not be considered
+  numerically validated for multi-output graphs until it is fixed.
+
 ## Known limitations
 
 - Some dynamic operators still read small values back to the CPU to size

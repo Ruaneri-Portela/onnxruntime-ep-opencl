@@ -83,6 +83,28 @@ O pipeline unificado mediu 16 frames porque o benchmark atinge o fim do
 vídeo a partir do segundo 10. O dividido mediu 30 frames. `ocr_ms` fica nulo
 nos dois casos porque não houve crops (zero detecções).
 
+## Correção numérica: residente x staging
+
+No mesmo frame (`best.onnx`, entrada 640x640 letterbox):
+
+| Modo | Detecções | Crops | diff máximo vs CPU |
+|---|---:|---:|---:|
+| Não residente (staging) | 9 | 22 | - (detecções idênticas) |
+| Residente (`OPENCL_EP_RESIDENT=1`) | 0 | 0 | 630,7 em `output0` |
+
+Investigação do modo residente até aqui, com evidências:
+
+- Modelos com uma única saída batem com a CPU (diff ≤ 6e-5 nos sondadores).
+- Modelos com duas ou mais saídas divergem (`cat_34` + `cat_35` juntos
+  falham, cada um isolado acerta).
+- Descartado: otimizações do grafo (falha também com
+  `ORT_DISABLE_ALL`), aliasing entrada/saída (0 ocorrências), corrida
+  assíncrona (forçar `clFinish` não muda o resultado), mem pattern
+  ligado/desligado, e duplo uso de buffers do pool (345 alocações para 345
+  liberações).
+- A causa raiz segue aberta; o caminho residente não deve ser considerado
+  numericamente validado para grafos multi-saída até a correção.
+
 ## Limitações conhecidas
 
 - Alguns operadores dinâmicos ainda leem pequenos valores de volta para a
