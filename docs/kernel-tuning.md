@@ -16,3 +16,18 @@ Todos os produtos e somas de índices e bytes devem caber no tipo de endereçame
 ## Protocolo de medição
 
 Compile no ICD real, valide contra CPU, descarte variantes inválidas. Compare shapes pequenos, irregulares e reais. Use 20 warmups, 100 amostras, mediana e p95; registrar GPU, driver, versão OpenCL C, flags, hash das fontes, shape, memória, custo de conversão e packing. Repetir em ordem alternada para reduzir efeitos de temperatura. Nenhuma configuração deve ser adotada automaticamente pelo runtime nesta fase.
+
+## Executor inicial de microbenchmarks
+
+Instale Python 3, NumPy, PyOpenCL e o ICD real do dispositivo. A ferramenta não requer ONNX Runtime nem altera o provider.
+
+```bash
+python -m pip install numpy pyopencl
+python src/kernels/benchmark.py --list
+python src/kernels/benchmark.py --device 0 --family NVIDIA/Ampere --shape 65 127 129 --tune --output ampere.json
+python src/kernels/benchmark.py --device 0 --family AMD/TeraScale2 --shape 64 128 256 --output legacy.json
+```
+
+Selecionar explicitamente o índice real, não assumir que 0 é a GPU. O executor compara GEMM genérico, GEMM da família e double buffer com referência CPU float64 arredondada a float32, valida antes/depois e registra p50/p95, amostras, identidade do dispositivo, driver, hash da fonte, opções e memória local/privada. --tune pesquisa TX/TY/PX/CY/TK somente no double buffer; limitações do dispositivo/kernel e falhas numéricas rejeitam candidatos. --fp16 testa uma variante separada, se extensão e arquivo existirem, e não participa da seleção FP32. O relatório JSON é offline e não ativa configurações no runtime.
+
+Escopo inicial: GEMM não transposto, batch 1. Conv NHWC4, Resize+Concat, LSTM, custo de pack e conversões ainda precisam de harness específico. O teste mede eventos do dispositivo, não latência end-to-end. A ordem dos candidatos não é intercalada; repetir em processos independentes antes de aceitar um vencedor. O autotuning inicial não é prova de ótimo global. Nenhum resultado de hardware foi produzido nesta revisão.
