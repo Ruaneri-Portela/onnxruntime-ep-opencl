@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <fstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -181,6 +182,34 @@ struct ResidentOp {
   // the same tensor (duplicated graph outputs) and the compile-time shapes.
   std::vector<size_t> output_source_indices;
   std::vector<std::vector<int64_t>> output_shapes;
+  std::vector<std::string> output_names;
+  std::string debug_name;
+
+  // Debug-only: write each produced output to OPENCL_EP_DUMP_DIR so resident
+  // values can be compared against the CPU reference with a tolerance.
+  void dump_tensor(const DeviceInfo& device, cl_mem buffer, size_t index,
+                   size_t tensor_bytes, int element_type,
+                   const std::vector<int64_t>& shape) const {
+    const char* dir = std::getenv("OPENCL_EP_DUMP_DIR");
+    if (dir == nullptr || buffer == nullptr || tensor_bytes == 0) return;
+    size_t capacity = 0;
+    if (clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(capacity), &capacity,
+                          nullptr) != CL_SUCCESS ||
+        capacity < tensor_bytes)
+      return;
+    std::vector<unsigned char> data(tensor_bytes);
+    read_resident_buffer(device, buffer, data.data(), tensor_bytes);
+    const auto name = index < output_names.size() ? output_names[index]
+                                                  : debug_name;
+    std::ofstream file(std::string(dir) + "/" + name + ".bin",
+                      std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(data.data()),
+               static_cast<std::streamsize>(tensor_bytes));
+    file.close();
+    std::fprintf(stderr, "DUMP %s %d", name.c_str(), element_type);
+    for (const auto dim : shape) std::fprintf(stderr, " %lld", (long long)dim);
+    std::fprintf(stderr, " %zu\n", tensor_bytes);
+  }
 
   void run(const DeviceInfo& device, Ort::KernelContext& ctx) const {
     // Extra outputs are graph outputs added for debugging; they alias the
@@ -1935,6 +1964,12 @@ struct ResidentOp {
         }
       }
     }
+    const auto dump_info = output.GetTensorTypeAndShapeInfo();
+    dump_tensor(device, output_buffer, 0,
+                dump_info.GetElementCount() *
+                    tensor_element_size(dump_info.GetElementType()),
+                static_cast<int>(dump_info.GetElementType()),
+                dump_info.GetShape());
   }
 };
 

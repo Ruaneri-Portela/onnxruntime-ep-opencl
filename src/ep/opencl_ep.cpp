@@ -3055,6 +3055,7 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
             plan.dynamic_resize_linear || plan.dynamic_nms) {
           auto info = std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
           plan.bind_inputs(source_node, Ort::ConstNode(fused_nodes[i]));
+          plan.debug_name = Ort::ConstNode(fused_nodes[i]).GetName();
           if (std::getenv("OPENCL_EP_TRACE")) {
             std::fprintf(stderr, "Resident partition %s: %s logical=%zu\n",
                          Ort::ConstNode(fused_nodes[i]).GetName().c_str(),
@@ -3069,6 +3070,9 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
               Ort::ConstGraph(graphs[i]).GetOutputs();
           plan.output_shapes.resize(partition_outputs.size());
           plan.output_source_indices.resize(partition_outputs.size());
+          plan.output_names.reserve(partition_outputs.size());
+          for (const auto& value : partition_outputs)
+            plan.output_names.push_back(value.GetName());
           for (size_t index = 0; index < partition_outputs.size(); ++index) {
             plan.output_source_indices[index] = index;
             for (size_t prior = 0; prior < index; ++prior)
