@@ -183,6 +183,16 @@ Medições de apoio:
   domina mesmo com poucas leituras.
 - Buffers pinned de host (`OPENCL_EP_PINNED_HOST_BUFFERS=1`): 922 ms contra
   924 ms no unificado - sem ganho.
+- Rastreada a origem por pilha (`OPENCL_EP_TRACE_READ_STACKS`) e por shape
+  (`OPENCL_EP_TRACE_READS`): a maioria das transferências é **H2D de pesos
+  constantes reenviados a cada frame** (ex.: 32× `[512,512,3,3]` de 9,4 MB),
+  via Memcpy do ORT, além de D2H pequenos de metadados. O upload custa
+  ~35 ms/frame; o grosso da espera (~920 ms) vem das leituras D2H
+  bloqueantes, cada uma drenando a fila in-order (~11 ms por leitura, contra
+  ~23 ms de GPU por frame).
+- O ORT só evita o reenvio de inicializadores se o EP os cachear e usar
+  `OrtNodeFusionOptions.drop_constant_initializers`, o que exige cachear
+  todos os pesos no EP - refatoração estrutural pendente.
 
 ## Limitações conhecidas
 

@@ -183,6 +183,16 @@ Supporting measurements:
   with few reads.
 - Pinned host buffers (`OPENCL_EP_PINNED_HOST_BUFFERS=1`): 922 ms vs
   924 ms on the unified pipeline - no gain.
+- Source traced by stack (`OPENCL_EP_TRACE_READ_STACKS`) and by shape
+  (`OPENCL_EP_TRACE_READS`): most transfers are **H2D re-uploads of
+  constant weights every frame** (e.g. 32x `[512,512,3,3]` at 9.4 MB) via
+  ORT Memcpy nodes, plus small metadata D2H reads. Uploads cost
+  ~35 ms/frame; the bulk of the wait (~920 ms) comes from blocking D2H
+  reads that each drain the in-order queue (~11 ms per read, against
+  ~23 ms of GPU work per frame).
+- ORT only skips re-uploading initializers if the EP caches them and uses
+  `OrtNodeFusionOptions.drop_constant_initializers`, which requires
+  caching every weight in the EP - a pending structural refactor.
 
 ## Known limitations
 

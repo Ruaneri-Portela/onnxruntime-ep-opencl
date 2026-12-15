@@ -78,6 +78,14 @@ struct ResidentTransfer final : OrtDataTransferImpl {
         if (src_bytes != dst_bytes)
           return self.api.CreateStatus(ORT_INVALID_ARGUMENT, "Tensor size mismatch");
         if (src_bytes == 0) continue;
+        if (std::getenv("OPENCL_EP_TRACE_READS")) {
+          std::fprintf(stderr, "XFER %s shape=[",
+                       self.is_ep_memory(dst_device) ? "H2D" : "D2H");
+          const auto shape = source_info.GetShape();
+          for (size_t d = 0; d < shape.size(); ++d)
+            std::fprintf(stderr, "%s%lld", d ? "," : "", (long long)shape[d]);
+          std::fprintf(stderr, "] bytes=%zu\n", src_bytes);
+        }
         void* src_data = nullptr;
         void* dst_data = nullptr;
         Ort::ThrowOnError(self.api.GetTensorMutableData(
