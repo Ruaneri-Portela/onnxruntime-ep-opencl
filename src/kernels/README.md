@@ -55,3 +55,7 @@ Benchmark selection per operation, shape, driver and device: 20 warmups, 100 tim
 ### One source, one microprogram
 
 Each .c file is a standalone OpenCL C program with exactly one __kernel entry point. It can be passed individually to clCreateProgramWithSource and built with -cl-std=CL1.2; it has no dependency on a separate kernel source or runtime-generated preamble. Internal helper functions/macros may remain in the same file. Multi-pass algorithms are separate programs with an explicit buffer and launch-order contract, like distinct shader stages or compute dispatches. The host owns compilation, argument binding, NDRange and dependencies. No main() and no host-side C compilation are required. For study, start with generic/elementwise.c, then generic/gemm.c and generic/conv.c, comparing their architecture variants. All sources are experimental until compiled and validated on the target devices.
+
+## Packed weights and recurrent projections
+
+See [optimization and validation guide](../../docs/kernel-optimization.md). Each architecture now includes pack_conv1x1_weights.c, conv1x1_packed.c, lstm_pack_recurrent.c, lstm_project_input.c and lstm_recurrent256.c. They are separate experimental FP32 microprograms, not enabled in production. All packed buffers are explicitly owned by the host and must be invalidated when their source weights change. Recurrent path requires a 256-lane workgroup, including a successful kernel-specific capability check; use an existing eligible implementation otherwise. Numerical accumulation order differs from the legacy path.
