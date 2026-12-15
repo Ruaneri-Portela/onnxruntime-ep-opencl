@@ -98,11 +98,6 @@ both):
 With identical detections, the resident path is ~1.7x faster than the
 CPU for YOLO and ~1.3x end to end; resident OCR is close to the CPU.
 
-Unified on the same segment: the CPU measured 15 frames (405.0 ms/frame,
-212 detections), while OpenCL resident measured only 1 frame at
-5304.4 ms - still far slower than the CPU on the unified graph, with only
-2 detections on that frame. It needs more optimization.
-
 ### Split pipeline assignment
 
 With Split-13 accepted, every model in the split pipeline is 100% OpenCL
@@ -134,6 +129,31 @@ Bugs fixed during the investigation:
 - `Softmax` normalized the whole tensor from the axis onward (`13123c3`).
 - 3D `MatMul/Gemm` collapsed the batch dimension (`85fbcee`).
 - Static `Split` with dropped outputs, and Split-13 accepted.
+
+## Unified pipeline: tracker state
+
+The unified model keeps the tracker state in tensors with dimension `T`
+(track rows), which grows every frame. CaptureAPI created the state
+tensors with the concrete `T` reported by the EP, so the next Run was
+rejected:
+
+```
+Got invalid dimensions for input: state_boxes
+ index: 0 Got: 408 Expected: 1024
+```
+
+Fixed in CaptureAPI (commit `172f1b7`): `T` stays dynamic so the EP can
+resolve the shape at runtime. Afterwards the unified pipeline runs on
+OpenCL with 15 frames and 212 detections - the same total as the CPU:
+
+| Provider | Frames | Detections | Mean (ms) | p50 (ms) | p95 (ms) | QPS |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 15 | 212 | 316.1 | 319.8 | 461.2 | 3.16 |
+| OpenCL resident | 15 | 212 | 1429.1 | 921.8 | 3700.8 | 0.70 |
+
+The unified pipeline is still slower than the CPU: the graph recompiles
+kernel plans when `T` changes size every frame. That is the next
+optimization target.
 
 ## Known limitations
 

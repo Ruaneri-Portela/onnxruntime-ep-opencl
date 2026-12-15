@@ -98,11 +98,6 @@ crops em ambos):
 Com detecções idênticas, o caminho residente é ~1,7x mais rápido que a
 CPU no YOLO e ~1,3x no e2e; o OCR residente fica próximo da CPU.
 
-Unificado no mesmo trecho: a CPU mediu 15 frames (405,0 ms/frame,
-212 detecções), enquanto o residente OpenCL mediu apenas 1 frame a
-5304,4 ms - ainda muito mais lento que a CPU no grafo unificado, com
-apenas 2 detecções nesse frame. Precisa de mais otimização.
-
 ### Atribuição do pipeline dividido
 
 Com a aceitação de Split-13, todos os modelos do pipeline dividido são
@@ -138,23 +133,26 @@ Bugs corrigidos durante a investigação:
 ## Pipeline unificado: estado do tracker
 
 O modelo unificado mantém o estado do tracker em tensores com dimensão `T`
-(linhas de tracks). Cada frame acrescenta tracks: partindo de estado zerado,
-um frame produz `next_state` com 72 linhas (8 detecções). O ONNX Runtime
-aceita esse crescimento no CPU EP (15 frames, 212 detecções, exit 0), mas no
-EP OpenCL a partição fusionada que consome `state_boxes` resolve `T` para um
-valor concreto (`64` por padrão, ou o valor de `MISA_UNIFIED_STATE_SIZE`) e
-rejeita o tensor maior:
+(linhas de tracks), que cresce a cada frame. O CaptureAPI criava os
+tensores de estado com o `T` concreto relatado pelo EP, e o Run seguinte
+era rejeitado:
 
 ```
 Got invalid dimensions for input: state_boxes
  index: 0 Got: 408 Expected: 1024
 ```
 
-Ou seja, o benchmark unificado pelo OpenCL fica bloqueado pela validação de
-shape exato nas fronteiras das partições fusionadas, não por erro numérico
-do provider: uma execução Python de um frame com estado zerado produz os
-mesmos 8 detecções e 72 linhas de `next_state` no CPU e no OpenCL, com
-diferenças numéricas dentro do ruído FP.
+Corrigido no CaptureAPI (commit `172f1b7`): `T` é mantida dinâmica para o EP
+resolver a forma em runtime. Depois disso o pipeline unificado roda no
+OpenCL com 15 frames e 212 detecções - o mesmo total do CPU:
+
+| Provider | Frames | Detecções | Médio (ms) | p50 (ms) | p95 (ms) | QPS |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 15 | 212 | 316,1 | 319,8 | 461,2 | 3,16 |
+| OpenCL residente | 15 | 212 | 1429,1 | 921,8 | 3700,8 | 0,70 |
+
+O unificado ainda é mais lento que a CPU: o grafo recompila planos de kernel
+quando `T` muda de tamanho a cada frame. É o próximo alvo de otimização.
 
 ## Limitações conhecidas
 
