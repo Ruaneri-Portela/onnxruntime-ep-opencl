@@ -310,6 +310,18 @@ cl_int profiled_write(CachedDeviceRuntime& runtime, cl_mem buffer,
                       const void* data, cl_uint wait_count,
                       const cl_event* wait_list, cl_event* event_out) {
   if (data == buffer && runtime.resident_sizes.count(buffer)) return CL_SUCCESS;
+  // At a mixed CPU/OpenCL boundary the "host" tensor may really be a device
+  // allocation; copy it instead of dereferencing it as host memory.
+  if (const auto device_source = static_cast<cl_mem>(const_cast<void*>(data));
+      runtime.resident_sizes.count(device_source)) {
+    cl_event event = nullptr;
+    const cl_int status = clEnqueueCopyBuffer(
+        runtime.queue, device_source, buffer, 0, offset, size, wait_count,
+        wait_list, event_out ? &event : nullptr);
+    if (event_out) *event_out = event;
+    else if (event) clReleaseEvent(event);
+    return status;
+  }
   cl_event event = nullptr;
   const auto start = std::chrono::steady_clock::now();
   const cl_bool actual_blocking =
@@ -362,6 +374,18 @@ cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
                      void* data, cl_uint wait_count,
                      const cl_event* wait_list, cl_event* event_out) {
   if (data == buffer && runtime.resident_sizes.count(buffer)) return CL_SUCCESS;
+  // Mirror of the write-side boundary: the destination may be a device
+  // allocation even though the caller treats it as host memory.
+  if (const auto device_destination = static_cast<cl_mem>(data);
+      runtime.resident_sizes.count(device_destination)) {
+    cl_event event = nullptr;
+    const cl_int status = clEnqueueCopyBuffer(
+        runtime.queue, buffer, device_destination, offset, 0, size, wait_count,
+        wait_list, event_out ? &event : nullptr);
+    if (event_out) *event_out = event;
+    else if (event) clReleaseEvent(event);
+    return status;
+  }
   cl_event event = nullptr;
   const auto start = std::chrono::steady_clock::now();
   if (!runtime.profiling_enabled) {
@@ -608,8 +632,8 @@ std::vector<DeviceInfo> enumerate_devices() {
 }
 
 cl_mem allocate_resident_buffer(const DeviceInfo& device, std::size_t bytes) {
-  if (bytes == 0 || (device.type & CL_DEVICE_TYPE_GPU) == 0)
-    throw std::invalid_argument("Resident allocation requires a GPU and nonzero size");
+  if (bytes == 0)
+    throw std::invalid_argument("Resident allocation requires a nonzero size");
   auto& cache = runtime_cache();
   std::lock_guard<std::mutex> lock(cache.mutex);
   auto& runtime = cache.for_device(device);
@@ -2661,7 +2685,14 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
   if (status != CL_SUCCESS || !kernel || !input_buffer || !weight_buffer ||
       !bias_buffer || !output_buffer) {
     cleanup();
-    throw std::runtime_error("OpenCL Conv2D kernel/buffer setup failed");
+    std::ostringstream message;
+    message << "OpenCL Conv2D kernel/buffer setup failed: status=" << status
+            << " kernel=" << (kernel != nullptr)
+            << " input=" << (input_buffer != nullptr)
+            << " weight=" << (weight_buffer != nullptr)
+            << " bias=" << (bias_buffer != nullptr)
+            << " output=" << (output_buffer != nullptr);
+    throw std::runtime_error(message.str());
   }
   status = clSetKernelArg(kernel, 0, sizeof(input_buffer), &input_buffer);
   if (status == CL_SUCCESS)

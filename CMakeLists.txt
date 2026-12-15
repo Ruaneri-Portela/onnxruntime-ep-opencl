@@ -11,14 +11,17 @@ if(NOT EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_ep_c_api.h")
     "Set ONNXRUNTIME_ROOT to an ONNX Runtime SDK containing onnxruntime_ep_c_api.h")
 endif()
 
-file(STRINGS "${ONNXRUNTIME_ROOT}/VERSION_NUMBER" ORT_SDK_VERSION LIMIT_COUNT 1)
-if(NOT ORT_SDK_VERSION STREQUAL "1.32.0")
-  message(FATAL_ERROR "Expected ORT SDK 1.32.0, found '${ORT_SDK_VERSION}'")
+if(EXISTS "${ONNXRUNTIME_ROOT}/VERSION_NUMBER")
+  file(STRINGS "${ONNXRUNTIME_ROOT}/VERSION_NUMBER" ORT_SDK_VERSION LIMIT_COUNT 1)
+  if(NOT ORT_SDK_VERSION STREQUAL "1.32.0")
+    message(FATAL_ERROR "Expected ORT SDK 1.32.0, found '${ORT_SDK_VERSION}'")
+  endif()
 endif()
 
 find_package(OpenCL REQUIRED)
 
 add_library(opencl_ep_runtime STATIC src/runtime/opencl_runtime.cpp)
+set_target_properties(opencl_ep_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(opencl_ep_runtime PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(opencl_ep_runtime PUBLIC OpenCL::OpenCL)
@@ -70,4 +73,11 @@ if(WIN32)
   add_executable(gpu_baseline_smoke tests/gpu_baseline_smoke.cpp)
   target_include_directories(gpu_baseline_smoke PRIVATE
     "${ONNXRUNTIME_ROOT}/include")
+endif()
+if(NOT WIN32)
+  add_executable(gpu_baseline_smoke tests/gpu_baseline_smoke.cpp)
+  target_include_directories(gpu_baseline_smoke PRIVATE
+    "${ONNXRUNTIME_ROOT}/include")
+  target_link_libraries(gpu_baseline_smoke PRIVATE
+    "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" ${CMAKE_DL_LIBS})
 endif()

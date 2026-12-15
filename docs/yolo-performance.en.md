@@ -65,6 +65,24 @@ boundary transfers per host node. The OCR `If` subgraphs have dynamic shapes
 (`N`/`T`) and stay on the CPU. Session creation took 2.5–2.9 s with the
 driver shader cache warm.
 
+## Other hosts (2026-12-14)
+
+Same `best.onnx` model, FP32, 20 warmed runs or one runner pass.
+
+| Host | Device | OpenCL | CPU | WebGPU |
+|---|---|---:|---:|---:|
+| Windows (Asus-De-Nero) | RTX 3050 | 52.6–58.8 ms | ~295–313 ms | 84–89 ms |
+| Windows | Iris Xe | 165–190 ms | — | 280–305 ms |
+| mercotainer | RTX 5090 | 29.5–30.1 ms | 241–266 ms | 29.1 ms |
+| jetsonorinnano | Orin (PoCL CUDA) | 182.6 ms | 924.9 ms | — |
+| WSL Ubuntu | PoCL CPU (i7-12700H) | 4,163 ms | 421 ms | — |
+
+Every case with a number passed the differential comparison against the
+host CPU. PoCL CUDA in WSL cannot compile the kernels (WSL has no CUDA
+toolkit installed) and the mercotainer AMD device has no OpenCL ICD
+installed; both need a sudo installation. The OCR `If` subgraphs stay on the
+CPU on all four hosts because of their dynamic shapes.
+
 ## Reproduction
 
 Run from the project root after the [build and input preparation](../README.en.md).

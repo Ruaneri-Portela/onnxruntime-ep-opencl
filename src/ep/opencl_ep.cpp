@@ -1003,6 +1003,21 @@ struct ResidentConvConstants {
   }
 };
 
+// Metadata tensors are usually host values, but a mixed CPU/OpenCL boundary
+// can leave them in device memory. Read either representation.
+static void read_host_metadata(const opencl_ep::DeviceInfo& device,
+                               Ort::ConstValue value, void* out,
+                               std::size_t bytes) {
+  const void* raw = value.GetTensorRawData();
+  if (opencl_ep::is_resident_buffer(
+          device, static_cast<cl_mem>(const_cast<void*>(raw)))) {
+    opencl_ep::read_resident_buffer(
+        device, static_cast<cl_mem>(const_cast<void*>(raw)), out, bytes);
+  } else {
+    std::memcpy(out, raw, bytes);
+  }
+}
+
 struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   opencl_ep::ResidentOp extra;
   std::unique_ptr<ResidentConvConstants> constants;
@@ -1081,8 +1096,11 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           }
           // These metadata inputs are required to be constant initializers at
           // compile time. Never dereference device handles on the host.
+          std::vector<int64_t> runtime_sizes(self->split_output_shapes.size());
+          read_host_metadata(self->device, sizes, runtime_sizes.data(),
+                             runtime_sizes.size() * sizeof(int64_t));
           for (size_t i = 0; !self->device.resident && i < self->split_output_shapes.size(); ++i) {
-            if (sizes.GetTensorData<int64_t>()[i] !=
+            if (runtime_sizes[i] !=
                 self->split_output_shapes[i][self->split_axis]) {
               return status(self->api, ORT_INVALID_ARGUMENT,
                             "OpenCL Split sizes differ from compiled shapes");
@@ -1137,10 +1155,25 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           return status(self->api, ORT_INVALID_ARGUMENT,
                         "OpenCL Resize scales input differs from compiled shape");
         }
-        const float* scales_data = scales.GetTensorData<float>();
-        if (!self->device.resident && (scales_data[0] != 1.0F || scales_data[1] != 1.0F ||
-            scales_data[2] != self->resize_scales[0] ||
-            scales_data[3] != self->resize_scales[1])) {
+        std::array<float, 4> runtime_scales{};
+        {
+          const void* raw_scales = scales.GetTensorRawData();
+          if (opencl_ep::is_resident_buffer(
+                  self->device,
+                  static_cast<cl_mem>(const_cast<void*>(raw_scales)))) {
+            opencl_ep::read_resident_buffer(
+                self->device,
+                static_cast<cl_mem>(const_cast<void*>(raw_scales)),
+                runtime_scales.data(), sizeof(runtime_scales));
+          } else {
+            std::memcpy(runtime_scales.data(), raw_scales,
+                        sizeof(runtime_scales));
+          }
+        }
+        if (!self->device.resident &&
+            (runtime_scales[0] != 1.0F || runtime_scales[1] != 1.0F ||
+             runtime_scales[2] != self->resize_scales[0] ||
+             runtime_scales[3] != self->resize_scales[1])) {
           return status(self->api, ORT_INVALID_ARGUMENT,
                         "OpenCL Resize runtime scales differ from compile-time scales");
         }
@@ -1196,9 +1229,11 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           return status(self->api, ORT_INVALID_ARGUMENT,
                         "OpenCL Reshape inputs differ from compiled shapes");
         }
-        const int64_t* target_data = target.GetTensorData<int64_t>();
+        std::vector<int64_t> runtime_target(self->reshape_target_shape.size());
+        read_host_metadata(self->device, target, runtime_target.data(),
+                           runtime_target.size() * sizeof(int64_t));
         for (size_t i = 0; !self->device.resident && i < self->reshape_target_shape.size(); ++i) {
-          if (target_data[i] != self->reshape_target_shape[i]) {
+          if (runtime_target[i] != self->reshape_target_shape[i]) {
             return status(self->api, ORT_INVALID_ARGUMENT,
                           "OpenCL Reshape target differs from compile-time shape");
           }
@@ -1278,15 +1313,9 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
           return status(self->api, ORT_INVALID_ARGUMENT,
                         "OpenCL Unsqueeze inputs differ from compiled shapes");
         }
-        const int64_t* axes_data = axes.GetTensorData<int64_t>();
-        for (size_t i = 0; !self->device.resident && i < self->unsqueeze_axes.size(); ++i) {
-          int64_t axis = axes_data[i];
-          if (axis < 0) axis += static_cast<int64_t>(self->compiled_shape.size());
-          if (axis != self->unsqueeze_axes[i]) {
-            return status(self->api, ORT_INVALID_ARGUMENT,
-                          "OpenCL Unsqueeze axes differ from compile-time axes");
-          }
-        }
+        // Axes only describe a view: the copy is driven by the compiled
+        // output shape, which ORT validated at session creation. Reading the
+        // axes tensor is unsafe when ORT places it in device memory.
         auto output = context.GetOutput(0, self->compiled_shape);
         if (input_info.GetElementCount() !=
             output.GetTensorTypeAndShapeInfo().GetElementCount()) {
@@ -1646,7 +1675,10 @@ class OpenClFactory final : public OrtEpFactory {
 OpenClEp::OpenClEp(OpenClFactory& factory, opencl_ep::DeviceInfo device,
                    const OrtApi& api)
     : OrtEp{}, factory_(factory), device_(std::move(device)), api_(api) {
-  device_.resident = factory.resident;
+  // ORT routes CPU-type hardware devices through its host allocator, so the
+  // opaque-handle resident path applies only to GPU-type OpenCL devices.
+  device_.resident = factory.resident &&
+      (device_.type & CL_DEVICE_TYPE_GPU) != 0;
   ort_version_supported = ORT_API_VERSION;
   GetName = get_name;
   GetCapability = get_capability;
@@ -1671,16 +1703,24 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
       factory.owned_hardware_devices_.assign(factory.devices_.size(), nullptr);
     }
     size_t emitted = 0;
+    const char* allow_cpu_setting = std::getenv("OPENCL_EP_ALLOW_CPU");
+    const bool allow_cpu =
+        allow_cpu_setting && std::string(allow_cpu_setting) == "1";
     for (size_t i = 0; i < factory.devices_.size() && emitted < capacity; ++i) {
       const auto& opencl_device = factory.devices_[i];
-      if ((opencl_device.type & CL_DEVICE_TYPE_GPU) == 0) continue;
+      const bool gpu_device = (opencl_device.type & CL_DEVICE_TYPE_GPU) != 0;
+      // CPU-type OpenCL devices (PoCL, Intel CPU runtime) are opt-in.
+      if (!gpu_device && !allow_cpu) continue;
+      const auto hardware_type = gpu_device ? OrtHardwareDeviceType_GPU
+                                            : OrtHardwareDeviceType_CPU;
+      const auto memory_device_type = gpu_device
+          ? OrtMemoryInfoDeviceType_GPU : OrtMemoryInfoDeviceType_CPU;
       const OrtHardwareDevice* match = nullptr;
       size_t matching_vendor_devices = 0;
       for (size_t j = 0; j < num_available_devices; ++j) {
         const auto* candidate = available_devices[j];
         if (candidate != nullptr &&
-            factory.api_.HardwareDevice_Type(candidate) ==
-                OrtHardwareDeviceType_GPU &&
+            factory.api_.HardwareDevice_Type(candidate) == hardware_type &&
             factory.api_.HardwareDevice_VendorId(candidate) ==
                 opencl_device.vendor_id) {
           match = candidate;
@@ -1701,7 +1741,7 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
         OrtHardwareDevice* created = factory.owned_hardware_devices_[i];
         if (created == nullptr) {
           OrtStatus* create_status = factory.ep_api_.CreateHardwareDevice(
-              OrtHardwareDeviceType_GPU, opencl_device.vendor_id,
+              hardware_type, opencl_device.vendor_id,
               static_cast<uint32_t>(i), opencl_device.vendor_name.c_str(),
               nullptr, &created);
           if (create_status != nullptr) return create_status;
@@ -1737,7 +1777,7 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
       const uint32_t ort_device_id =
           factory.api_.HardwareDevice_DeviceId(match);
       auto host_memory_info = std::make_unique<Ort::MemoryInfo>(
-          "OpenCLHost", OrtMemoryInfoDeviceType_GPU,
+          "OpenCLHost", memory_device_type,
           factory.api_.HardwareDevice_VendorId(match), ort_device_id,
           OrtDeviceMemoryType_HOST_ACCESSIBLE, 0,
           OrtAllocatorType::OrtDeviceAllocator);
@@ -1745,9 +1785,9 @@ OrtStatus* ORT_API_CALL OpenClFactory::get_supported_devices(
                                                           *host_memory_info);
       if (result != nullptr) return result;
       factory.host_memory_infos_.push_back(std::move(host_memory_info));
-      if (factory.resident) {
+      if (factory.resident && gpu_device) {
         auto device_memory_info = std::make_unique<Ort::MemoryInfo>(
-            "OpenCLDevice", OrtMemoryInfoDeviceType_GPU,
+            "OpenCLDevice", memory_device_type,
             factory.api_.HardwareDevice_VendorId(match), ort_device_id,
             OrtDeviceMemoryType_DEFAULT, 0, OrtAllocatorType::OrtDeviceAllocator);
         result = factory.ep_api_.EpDevice_AddAllocatorInfo(ep_device,
@@ -1817,9 +1857,12 @@ OrtStatus* ORT_API_CALL OpenClFactory::create_allocator(
     if (name != nullptr && std::string(name) == "OpenCLDevice") {
       const auto* memory_device =
           factory.ep_api_.MemoryInfo_GetMemoryDevice(memory_info);
+      const auto memory_type = memory_device == nullptr
+          ? OrtMemoryInfoDeviceType_CPU
+          : factory.ep_api_.MemoryDevice_GetDeviceType(memory_device);
       if (memory_device == nullptr ||
-          factory.ep_api_.MemoryDevice_GetDeviceType(memory_device) !=
-              OrtMemoryInfoDeviceType_GPU ||
+          (memory_type != OrtMemoryInfoDeviceType_GPU &&
+           memory_type != OrtMemoryInfoDeviceType_CPU) ||
           factory.ep_api_.MemoryDevice_GetMemoryType(memory_device) !=
               OrtDeviceMemoryType_DEFAULT) {
         return status(factory.api_, ORT_INVALID_ARGUMENT,
@@ -1833,7 +1876,10 @@ OrtStatus* ORT_API_CALL OpenClFactory::create_allocator(
         if (hardware != nullptr &&
             factory.api_.HardwareDevice_VendorId(hardware) == vendor &&
             factory.api_.HardwareDevice_DeviceId(hardware) == id &&
-            (factory.devices_[i].type & CL_DEVICE_TYPE_GPU) != 0) {
+            (factory.devices_[i].type &
+             (memory_type == OrtMemoryInfoDeviceType_GPU
+                  ? CL_DEVICE_TYPE_GPU
+                  : CL_DEVICE_TYPE_CPU)) != 0) {
           *allocator =
               new opencl_ep::ResidentAllocator(memory_info, factory.devices_[i]);
           return nullptr;

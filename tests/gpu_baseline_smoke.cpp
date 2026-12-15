@@ -2,7 +2,11 @@
 #include "onnxruntime_cxx_api.h"
 #undef ORT_API_MANUAL_INIT
 
+#if defined(_WIN32)
 #include <Windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -30,6 +34,8 @@ int main(int argc, char** argv) {
       std::strtoul(argv[5], nullptr, 16));
   const auto adapter_index = std::string(argv[6]);
 
+  const OrtApiBase* api_base = nullptr;
+#if defined(_WIN32)
   SetDllDirectoryW(ort_path.parent_path().c_str());
   HMODULE ort_module = LoadLibraryW(ort_path.c_str());
   if (!ort_module) {
@@ -42,7 +48,12 @@ int main(int argc, char** argv) {
     std::cerr << "Could not locate OrtGetApiBase\n";
     return 1;
   }
-  const OrtApi* api = get_api_base()->GetApi(ORT_API_VERSION);
+  api_base = get_api_base();
+#else
+  (void)ort_path;
+  api_base = OrtGetApiBase();
+#endif
+  const OrtApi* api = api_base->GetApi(ORT_API_VERSION);
   if (!api) {
     std::cerr << "ORT API version is incompatible\n";
     return 1;
@@ -50,11 +61,20 @@ int main(int argc, char** argv) {
   Ort::InitApi(api);
   try {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "GPU baseline smoke");
+    const bool cpu_mode = adapter_index == "cpu";
     const bool cl = adapter_index == "opencl";
-    const std::string provider = cl ? "OpenCL" : "WebGPU";
+    const std::string provider =
+        cpu_mode ? "CPU" : (cl ? "OpenCL" : "WebGPU");
+    if (!cpu_mode) {
+#if defined(_WIN32)
     env.RegisterExecutionProviderLibrary(cl ? "opencl" : "webgpu", ep_path.wstring());
+#else
+    env.RegisterExecutionProviderLibrary(cl ? "opencl" : "webgpu", ep_path.string());
+#endif
+    }
     const auto devices = env.GetEpDevices();
     size_t selected_index = devices.size();
+    if (!cpu_mode) {
     for (size_t i = 0; i < devices.size(); ++i) {
       const auto& device = devices[i];
       if (std::string(device.EpName()) == (cl ? "OpenCLExecutionProvider" : "WebGpuExecutionProvider") &&
@@ -65,6 +85,7 @@ int main(int argc, char** argv) {
     }
     if (selected_index == devices.size()) {
       throw std::runtime_error("No EP device matches requested vendor");
+    }
     }
 
     Ort::SessionOptions options;
@@ -83,14 +104,20 @@ int main(int argc, char** argv) {
     } else if (disable_graph_optimization) {
       options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
     }
-    options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
-    options.AppendExecutionProvider_V2(
-        env, {devices[selected_index]},
-        cl ? std::unordered_map<std::string, std::string>{} :
-             std::unordered_map<std::string, std::string>{{"adapterIndex", adapter_index}});
+    if (!cpu_mode) {
+      options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+      options.AppendExecutionProvider_V2(
+          env, {devices[selected_index]},
+          cl ? std::unordered_map<std::string, std::string>{} :
+               std::unordered_map<std::string, std::string>{{"adapterIndex", adapter_index}});
+    }
     const bool guide = std::getenv("OPENCL_EP_GUIDE_BENCH") != nullptr;
     const auto session_start = std::chrono::steady_clock::now();
+    #if defined(_WIN32)
     Ort::Session session(env, model_path.wstring().c_str(), options);
+#else
+    Ort::Session session(env, model_path.string().c_str(), options);
+#endif
     const auto session_end = std::chrono::steady_clock::now();
 
     Ort::AllocatorWithDefaultOptions allocator;
@@ -142,7 +169,11 @@ int main(int argc, char** argv) {
       cpu_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
     }
     if (disable_graph_optimization) cpu_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    #if defined(_WIN32)
     Ort::Session cpu_session(env, model_path.wstring().c_str(), cpu_options);
+#else
+    Ort::Session cpu_session(env, model_path.string().c_str(), cpu_options);
+#endif
     auto cpu_outputs = cpu_session.Run(run_options, input_names.data(),
                                        &input_value, 1, output_names.data(),
                                        output_names.size());
@@ -210,8 +241,14 @@ int main(int argc, char** argv) {
     uint64_t w0=0,k0=0,r0=0;
     const char* setting=std::getenv("OPENCL_EP_PROFILE");
     if (cl && setting && std::string(setting)=="1") {
+#if defined(_WIN32)
       profile=reinterpret_cast<Profile>(GetProcAddress(GetModuleHandleW(ep_path.filename().c_str()),
                                                        "OpenClEpGetDeviceProfile"));
+#else
+      void* ep_module = dlopen(ep_path.c_str(), RTLD_NOW);
+      profile = ep_module ? reinterpret_cast<Profile>(
+          dlsym(ep_module, "OpenClEpGetDeviceProfile")) : nullptr;
+#endif
       if (!profile) throw std::runtime_error("Missing OpenCL profile");
       profile(vendor_id,&w0,&k0,&r0,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr);
     }
@@ -257,7 +294,7 @@ int main(int argc, char** argv) {
         std::accumulate(run_ms.begin(), run_ms.end(), 0.0) / run_ms.size();
     if (guide) {
       using Milliseconds = std::chrono::duration<double, std::milli>;
-      std::cout << "ORT=" << get_api_base()->GetVersionString()
+      std::cout << "ORT=" << api_base->GetVersionString()
                 << " session_ms=" << Milliseconds(session_end-session_start).count()
                 << " first_run_ms=" << Milliseconds(first_end-first_start).count()
                 << " warmups=" << warmups << "\nsamples_ms";

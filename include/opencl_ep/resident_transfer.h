@@ -19,16 +19,20 @@ struct ResidentTransfer final : OrtDataTransferImpl {
     CopyTensors = copy_tensors;
   }
 
-  bool is_gpu(const OrtMemoryDevice* memory) const {
-    return memory &&
-           ep_api.MemoryDevice_GetDeviceType(memory) == OrtMemoryInfoDeviceType_GPU &&
+  bool is_ep_memory(const OrtMemoryDevice* memory) const {
+    if (!memory) return false;
+    const auto expected = (device.type & CL_DEVICE_TYPE_GPU) != 0
+                              ? OrtMemoryInfoDeviceType_GPU
+                              : OrtMemoryInfoDeviceType_CPU;
+    return ep_api.MemoryDevice_GetDeviceType(memory) == expected &&
            ep_api.MemoryDevice_GetMemoryType(memory) == OrtDeviceMemoryType_DEFAULT &&
            ep_api.MemoryDevice_GetVendorId(memory) == device.vendor_id &&
            ep_api.MemoryDevice_GetDeviceId(memory) == device_id;
   }
   bool is_cpu(const OrtMemoryDevice* memory) const {
     return memory &&
-           ep_api.MemoryDevice_GetDeviceType(memory) == OrtMemoryInfoDeviceType_CPU;
+           ep_api.MemoryDevice_GetDeviceType(memory) == OrtMemoryInfoDeviceType_CPU &&
+           !is_ep_memory(memory);
   }
   static void ORT_API_CALL release(OrtDataTransferImpl* base) noexcept {
     delete static_cast<ResidentTransfer*>(base);
@@ -37,8 +41,8 @@ struct ResidentTransfer final : OrtDataTransferImpl {
                                     const OrtMemoryDevice* src,
                                     const OrtMemoryDevice* dst) noexcept {
     const auto& self = *static_cast<const ResidentTransfer*>(base);
-    return (self.is_cpu(src) && self.is_gpu(dst)) ||
-           (self.is_gpu(src) && self.is_cpu(dst));
+    return (self.is_cpu(src) && self.is_ep_memory(dst)) ||
+           (self.is_ep_memory(src) && self.is_cpu(dst));
   }
   static OrtStatus* ORT_API_CALL copy_tensors(
       OrtDataTransferImpl* base, const OrtValue** src, OrtValue** dst,
@@ -79,7 +83,7 @@ struct ResidentTransfer final : OrtDataTransferImpl {
         Ort::ThrowOnError(self.api.GetTensorMutableData(
             const_cast<OrtValue*>(src[i]), &src_data));
         Ort::ThrowOnError(self.api.GetTensorMutableData(dst[i], &dst_data));
-        if (self.is_gpu(dst_device))
+        if (self.is_ep_memory(dst_device))
           write_resident_buffer(self.device, static_cast<cl_mem>(dst_data),
                                 src_data, src_bytes);
         else

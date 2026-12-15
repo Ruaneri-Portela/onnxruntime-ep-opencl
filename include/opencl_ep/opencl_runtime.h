@@ -44,6 +44,10 @@ struct DeviceProfileStats {
   uint64_t upload_host_ns{};
   uint64_t kernel_submit_host_ns{};
   uint64_t download_host_ns{};
+  // Host-side driver work outside the enqueue: program lookup/build and
+  // clCreateKernel.
+  uint64_t program_host_ns{};
+  uint64_t kernel_create_host_ns{};
 };
 
 enum class ElementwiseOp : uint32_t {
