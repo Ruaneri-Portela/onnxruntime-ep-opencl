@@ -200,9 +200,21 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     }
     body << "uint N=" << N << ",K=" << K << ",r=i/N,c=i%N;float s=0;";
     if (bias) body << "s=b[c];";
-    body << "for(uint k=0;k<K;k+=256){float part=0.f;"
-            "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
-         << (trans?"c*K+j":"j*N+c") << "],part);s+=part;}y[i]=s;";
+    const char* vector_setting = std::getenv("OPENCL_EP_GEMM_VEC");
+    const bool vector_loads =
+        trans && K % 4 == 0 &&
+        (!vector_setting || std::string(vector_setting) != "0");
+    if (vector_loads) {
+      // Same FMA order as the scalar loop, with float4 loads.
+      body << "for(uint k=0;k<K;k+=256){float part=0.f;uint e=min(K,k+256u);"
+              "for(uint j=k;j<e;j+=4){float4 a4=vload4(0,x+r*K+j),w4=vload4(0,w+c*K+j);"
+              "part=fma(a4.s0,w4.s0,part);part=fma(a4.s1,w4.s1,part);"
+              "part=fma(a4.s2,w4.s2,part);part=fma(a4.s3,w4.s3,part);}s+=part;}y[i]=s;";
+    } else {
+      body << "for(uint k=0;k<K;k+=256){float part=0.f;"
+              "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
+           << (trans?"c*K+j":"j*N+c") << "],part);s+=part;}y[i]=s;";
+    }
   } else if (op=="GridSample") {
     if (x!=Shape{1,1,32,100} || in.size()!=2 || type(in[1])!=fp || shape(in[1])!=Shape{1,32,100,2} ||
         text("padding_mode")!="border" || text("mode")!="bilinear" || integer("align_corners",0)!=1) return {};

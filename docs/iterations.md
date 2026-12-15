@@ -36,6 +36,12 @@ identificado; diferenças entre processos podem incluir variação de clocks.
 | 16 linhas de canais | 52,64 / 164,79 | Padrão NVIDIA; 8 linhas na Intel; bateria completa |
 | 128 posições × 256 lanes | ~126 / 191 | Pior que 64 posições; não adotado |
 | Duplo buffer em memória local | ~55,5 / ~188 | Neutro dentro do ruído; `OPENCL_EP_PIPELINE=0` por padrão |
+| Cargas float4 no Gemm/MatMul | ~41,6 / — | A/B 41,6 vs 43,75 ms; dentro do ruído, mantido |
+
+A RTX 3050 operou a 1740 MHz (máximo 2100) e 16–22 W sob carga, com
+59–64 °C. A variação entre processos chegou a dezenas de por cento em OCR e
+YOLO, então comparações A/B na mesma rodada são mais confiáveis que números
+absolutos de execuções distantes.
 | K=16 com 16 linhas | 49,57 / — | ~8% melhor, mas o K=16 já falhou numa rodada longa |
 | Protocolo 20+100 final | 58,80 / 190,89 | WebGPU 88,59 / 305,39; [guia](guide.md) |
 

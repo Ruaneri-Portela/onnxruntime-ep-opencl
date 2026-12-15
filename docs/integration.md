@@ -97,6 +97,7 @@ O valor volta a 8 se a dimensão não for divisível pela profundidade escolhida
 `OPENCL_EP_TILE_POS=64` ou `128` fixa as posições por workgroup; 128 e 96 não
 superaram 64 e ficam experimentais. `OPENCL_EP_PIPELINE=1` ativa duplo buffer
 em memória local no GEMM (neutro nas medições; padrão desligado).
+`OPENCL_EP_GEMM_VEC=0` desativa as cargas `float4` do Gemm/MatMul residente.
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.

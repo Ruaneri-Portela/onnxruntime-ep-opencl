@@ -99,6 +99,7 @@ falls back to 8 if the dimension is not divisible by the chosen depth.
 `OPENCL_EP_TILE_POS=64` or `128` sets positions per workgroup; 128 and 96 did
 not beat 64 and remain experimental. `OPENCL_EP_PIPELINE=1` enables
 double-buffered local memory in GEMM (neutral in measurements; off by default).
+`OPENCL_EP_GEMM_VEC=0` disables the `float4` loads of the resident Gemm/MatMul.
 
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.
