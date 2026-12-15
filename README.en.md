@@ -61,3 +61,7 @@ files are smaller, but still use FP32 convolutions.
 - `src/runtime/opencl_runtime.cpp`: kernels, queues, events and buffer pool.
 - `include/opencl_ep/`: allocation, transfer and execution interfaces.
 - `tests/`: ORT runners, micrographs and PowerShell scripts.
+
+## Standalone GPU microprograms
+
+See [kernel architecture (Portuguese)](docs/kernel-architecture.md), [standalone OpenCL C sources](src/kernels/README.md) and [contributor instructions](AGENTS.md). These sources are not integrated into production dispatch or CMake yet.

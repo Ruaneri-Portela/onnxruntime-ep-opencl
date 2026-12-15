@@ -1,5 +1,7 @@
 # Standalone architecture kernel sources (OpenCL C 1.2)
 
+[Architecture and study guide (Portuguese)](../../docs/kernel-architecture.md) · [Contributor rules](../../AGENTS.md)
+
 Not integrated into the runtime or CMake. These are candidates, not measured speedups. Each source is independently compiled with -cl-std=CL1.2 (do not concatenate without isolating macros). FP32 only. The generic/ directory is the portable reference candidate. Existing production kernels are untouched.
 
 | Directory | Target | Conv/GEMM local | Register tile (positions x channels) | K | LDS Conv/GEMM bytes | Elementwise vector | Transpose tile | Reduce WG |
