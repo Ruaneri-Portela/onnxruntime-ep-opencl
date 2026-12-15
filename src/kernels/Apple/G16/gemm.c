@@ -13,7 +13,7 @@ typedef long coord_t;
 #define MAC(a,b,c) fma((b),(c),(a))
 __attribute__((reqd_work_group_size(TX,TY,1)))
 __kernel void gemm(__global const float* A,__global const float* B,__global float* C,
- uint M,uint N,uint K,uint batches,size_t sa,size_t sb,size_t sc,float alpha,float beta) {
+ uint M,uint N,uint K,uint batches,ulong sa,ulong sb,ulong sc,float alpha,float beta) {
  uint lx=get_local_id(0),ly=get_local_id(1),lid=ly*TX+lx;
  idx_t p0=(idx_t)get_group_id(0)*TP,r0=(idx_t)get_group_id(1)*TC,batch=get_group_id(2);
  if(batch>=batches || p0>=N || r0>=M) return;

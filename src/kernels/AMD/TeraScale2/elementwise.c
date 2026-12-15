@@ -1,5 +1,4 @@
-/* AMD/TeraScale2: OpenCL C 1.2 FP32; candidate, not hardware-benchmarked. */
-/* Same-shape FP32; op 0 add,1 sub,2 mul,3 div,4 max,5 min,6 SiLU,7 sigmoid,8 ReLU. All pointers valid. Global ceil(n/4). */
+/* AMD/TeraScale2: same-shape FP32, op 0 add,1 sub,2 mul,3 div,4 max,5 min,6 SiLU,7 sigmoid,8 ReLU. Global ceil(n/4); all pointers valid. */
 typedef uint idx_t;
 __kernel void elementwise(__global const float* a,__global const float* b,__global float* y,uint n,uint op){
  idx_t g=get_global_id(0);if(g>=n/4+(n%4!=0))return;idx_t i=g*4;
