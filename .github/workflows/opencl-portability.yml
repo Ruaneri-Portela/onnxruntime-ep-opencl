@@ -1,0 +1,30 @@
+name: OpenCL 1.2 portability
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pocl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCL ICD and CPU device
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build ocl-icd-opencl-dev pocl-opencl-icd clinfo
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENCL_EP_RUNTIME_ONLY=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Enumerate devices
+        run: ./build/opencl_ep_probe --list
+      - name: Check runtime correctness
+        run: ctest --test-dir build --output-on-failure
+      - name: Check 1.2 language on a CPU OpenCL implementation
+        env:
+          POCL_CL_VERSION: "1.2"
+        run: ctest --test-dir build --output-on-failure
+      - name: Check GEMM fallback and alternative tile geometry
+        run: |
+          OPENCL_EP_GEMM=0 ./build/opencl_portability_smoke
+          OPENCL_EP_TILE_K=4 OPENCL_EP_TILE_POS=128 ./build/opencl_portability_smoke
