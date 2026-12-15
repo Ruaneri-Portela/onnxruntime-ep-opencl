@@ -1261,6 +1261,8 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
                     "OpenCL dynamic Gemm requires matrix inputs");
     const int64_t rows = x_shape[x_shape.size() - 2];
     const int64_t depth = x_shape.back();
+    // A 3D [1, M, K] input keeps its batch dimension in the output.
+    const bool batch_rank = x_shape.size() == 3;
     const int64_t columns =
         gemm_trans ? w_shape[w_shape.size() - 2] : w_shape.back();
     if (rows <= 0 || depth <= 0 || columns <= 0 ||
@@ -1291,7 +1293,8 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         if (plan.source.empty())
           return status(api, ORT_INVALID_ARGUMENT,
                         "OpenCL dynamic Gemm is unsupported");
-        plan.shape = {rows, columns};
+        plan.shape = batch_rank ? std::vector<int64_t>{1, rows, columns}
+                                : std::vector<int64_t>{rows, columns};
         plan.global =
             static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns);
         plan.slots = gemm_slots;

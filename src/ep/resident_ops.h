@@ -897,6 +897,14 @@ struct ResidentOp {
           requested[static_cast<size_t>(inferred_axis)] =
               static_cast<int64_t>(input_count / known_product);
       } else if (known_product != input_count) {
+        if (std::getenv("OPENCL_EP_TRACE")) {
+          std::fprintf(stderr, "Reshape mismatch: input_count=%zu target=",
+                       input_count);
+          for (const auto dim : requested)
+            std::fprintf(stderr, " %lld", (long long)dim);
+          std::fprintf(stderr, " allowzero=%d\n",
+                       reshape_allowzero ? 1 : 0);
+        }
         throw std::runtime_error("Reshape changes the element count");
       }
       output_shape = std::move(requested);
