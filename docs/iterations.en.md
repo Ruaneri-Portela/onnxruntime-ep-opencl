@@ -46,6 +46,7 @@ between processes may include clock variation.
 | Automatic split-K on the RTX 5090 | 15.6–18.6 | No split: 31.1; fixed S=4: 23.4–24.4 |
 | Automatic split-K on the 3050/Iris | 89.0 / 188.8 | Control 92.5 / 197.2; ~4–5%, within noise |
 | Sliding window for K≥4096 | 106.0 / 203.6 | Paired 20+100 protocol: 31% on the RTX and 37% on the Iris over 153.9 / 330.9 |
+| Same change on the RTX 5090 | 16.8 / 16.5 | Neutral to worse; the preference is limited to GPUs under 128 CUs |
 | Paired 20+100 protocol, auto | 98.7 / 191.6 | Control 100.7 / 201.6; ~2% and ~5%, not promoted |
 | 32 channel rows | 88.1 / 1036.9 | Register spilling; 16 rows gave 64.5 / 224.1 |
 | Dynamic Gemm/MatMul (JIT) | 49.4 / 99.6 | OCR control 52.2 / 98.9; within noise |

@@ -2331,6 +2331,8 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       : 4096u;
   const bool prefer_spatial =
       spatial_shape && !device.quantized && spatial_min_k != 0 &&
+      // Large GPUs keep the split-K GEMM path, where it measured best.
+      (spatial_min_k_setting != nullptr || device.compute_units < 128) &&
       weight_count / output_channels >= spatial_min_k;
   const bool use_gemm = !gemm_setting || (*gemm_setting == '1' ||
       (pointwise_tiled && *gemm_setting == 'p') || (spatial && *gemm_setting == 's'));
