@@ -177,7 +177,17 @@ struct CachedDeviceRuntime {
     const cl_mem_flags flags =
         CL_MEM_READ_WRITE |
         (host_pinned_buffers ? CL_MEM_ALLOC_HOST_PTR : 0);
-    return clCreateBuffer(context, flags, bytes, nullptr, status);
+    cl_mem buffer = clCreateBuffer(context, flags, bytes, nullptr, status);
+    // Idle allocations should not starve a new shape on memory-constrained GPUs.
+    if (!buffer && (*status == CL_MEM_OBJECT_ALLOCATION_FAILURE ||
+                    *status == CL_OUT_OF_RESOURCES) && pooled_bytes) {
+      for (const auto& entry : free_buffers)
+        for (const auto idle : entry.second) clReleaseMemObject(idle);
+      free_buffers.clear();
+      pooled_bytes = 0;
+      buffer = clCreateBuffer(context, flags, bytes, nullptr, status);
+    }
+    return buffer;
   }
 
   cl_kernel kernel_for(cl_program program, const std::string& source,
@@ -340,7 +350,7 @@ cl_int profiled_write(CachedDeviceRuntime& runtime, cl_mem buffer,
     if (runtime.host_pinned_buffers) {
       cl_int status = CL_SUCCESS;
       void* mapped = clEnqueueMapBuffer(
-          runtime.queue, buffer, blocking, CL_MAP_WRITE, offset, size,
+          runtime.queue, buffer, CL_TRUE, CL_MAP_WRITE, offset, size,
           wait_count, wait_list, nullptr, &status);
       if (status != CL_SUCCESS) return status;
       if (mapped == nullptr) return CL_MAP_FAILURE;
@@ -402,7 +412,7 @@ cl_int profiled_read(CachedDeviceRuntime& runtime, cl_mem buffer,
     if (runtime.host_pinned_buffers) {
       cl_int status = CL_SUCCESS;
       void* mapped = clEnqueueMapBuffer(
-          runtime.queue, buffer, blocking, CL_MAP_READ, offset, size,
+          runtime.queue, buffer, CL_TRUE, CL_MAP_READ, offset, size,
           wait_count, wait_list, nullptr, &status);
       if (status != CL_SUCCESS) return status;
       if (mapped == nullptr) return CL_MAP_FAILURE;
@@ -514,7 +524,7 @@ struct RuntimeCache {
       runtime->profiling_enabled =
           profiling != nullptr && std::string(profiling) == "1";
       runtime->kernel_cache_enabled =
-          kernel_cache != nullptr && std::string(kernel_cache) == "1";
+          kernel_cache == nullptr || std::string(kernel_cache) == "1";
       runtime->host_pinned_buffers =
           pinned_buffers != nullptr && std::string(pinned_buffers) == "1";
       const std::string async_setting =
@@ -522,8 +532,10 @@ struct RuntimeCache {
       runtime->async_uploads =
           async_setting == "1" ||
           (async_setting == "intel" && device.vendor_id == 0x8086);
-      runtime->context =
-          clCreateContext(nullptr, 1, &device.device, nullptr, nullptr, &status);
+      const cl_context_properties properties[] = {
+          CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(device.platform), 0};
+      runtime->context = clCreateContext(properties, 1, &device.device,
+                                         nullptr, nullptr, &status);
       if (status != CL_SUCCESS || runtime->context == nullptr) {
         throw std::runtime_error("OpenCL cache: clCreateContext failed");
       }
@@ -567,12 +579,12 @@ struct RuntimeCache {
     cl_program program = clCreateProgramWithSource(
         runtime.context, 1, &source_ptr, &source_size, &status);
     if (status == CL_SUCCESS && program != nullptr) {
-      const char* options = nullptr;
+      const char* options = "-cl-std=CL1.2";
       if (source.find("sat_rte") != std::string::npos || source.find("y[i]=s/N") != std::string::npos) {
         cl_device_fp_config fp{};
         clGetDeviceInfo(device.device,CL_DEVICE_SINGLE_FP_CONFIG,sizeof(fp),&fp,nullptr);
         if (fp & CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT)
-          options = "-cl-fp32-correctly-rounded-divide-sqrt";
+          options = "-cl-std=CL1.2 -cl-fp32-correctly-rounded-divide-sqrt";
       }
       status = clBuildProgram(program, 1, &device.device, options, nullptr,
                               nullptr);
@@ -643,6 +655,12 @@ std::vector<DeviceInfo> enumerate_devices() {
       continue;
     }
     for (const auto device : devices) {
+      if (!device_value<cl_bool>(device, CL_DEVICE_AVAILABLE) ||
+          !device_value<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE)) continue;
+      const auto language = device_string(device, CL_DEVICE_OPENCL_C_VERSION);
+      unsigned major = 0, minor = 0;
+      if (std::sscanf(language.c_str(), "OpenCL C %u.%u", &major, &minor) != 2 ||
+          major < 1 || (major == 1 && minor < 2)) continue;
       result.push_back({platform, device,
                         platform_string(platform, CL_PLATFORM_NAME),
                         device_string(device, CL_DEVICE_NAME),
@@ -651,7 +669,7 @@ std::vector<DeviceInfo> enumerate_devices() {
                         device_value<cl_device_type>(device, CL_DEVICE_TYPE),
                         device_value<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
                         device_string(device, CL_DEVICE_VERSION),
-                        device_string(device, CL_DEVICE_OPENCL_C_VERSION)});
+                        language});
     }
   }
   return result;
@@ -932,7 +950,7 @@ double run_add_probe(const DeviceInfo& device, std::size_t element_count,
     release_context();
   };
   if (status != CL_SUCCESS || program == nullptr ||
-      clBuildProgram(program, 1, &device.device, nullptr, nullptr, nullptr) !=
+      clBuildProgram(program, 1, &device.device, "-cl-std=CL1.2", nullptr, nullptr) !=
           CL_SUCCESS) {
     cleanup();
     throw std::runtime_error("Could not build the OpenCL Add probe kernel");
@@ -2377,7 +2395,24 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
        (spatial_max_groups != 0 &&
         ((output_height * output_width + tile_pos - 1) / tile_pos) *
                 gemm_channel_groups <= spatial_max_groups));
+  const auto max_group = device_value<std::size_t>(device.device, CL_DEVICE_MAX_WORK_GROUP_SIZE);
+  const auto max_dims = device_value<cl_uint>(device.device, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS);
+  std::vector<std::size_t> max_items(max_dims);
+  const bool item_limits_ok = max_dims != 0 && clGetDeviceInfo(
+      device.device, CL_DEVICE_MAX_WORK_ITEM_SIZES,
+      max_items.size() * sizeof(std::size_t), max_items.data(), nullptr) == CL_SUCCESS;
+  const auto local_memory = device_value<cl_ulong>(device.device, CL_DEVICE_LOCAL_MEM_SIZE);
+  // Conservatively budget the requested depth and optional double buffering.
+  const auto* depth_option = std::getenv("OPENCL_EP_TILE_K");
+  const unsigned max_depth = depth_option && std::strcmp(depth_option, "32") == 0 ? 32 :
+      depth_option && std::strcmp(depth_option, "16") == 0 ? 16 : 8;
+  const auto* pipeline_option = std::getenv("OPENCL_EP_PIPELINE");
+  const unsigned stages = pipeline_option && std::string(pipeline_option) != "0" ? 2 : 1;
+  const auto required_local = static_cast<cl_ulong>(max_depth) *
+      (tile_pos + rows * 8) * sizeof(float) * stages;
   const bool gemm = device.resident && use_gemm && !prefer_spatial &&
+      item_limits_ok && static_cast<std::size_t>(tile_lanes) <= max_group &&
+      static_cast<std::size_t>(tile_lanes) <= max_items[0] && required_local <= local_memory &&
       (spatial_shape || (pointwise_tiled && stride_height == 1 && !pad_top && !pad_left &&
                    batches == 1 && input_width == output_width && input_height == output_height)) &&
       input_channels % 8 == 0 && output_channels % 32 == 0 &&
@@ -2463,7 +2498,8 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
     }
     const auto emit_weights = [&](const char* target, const std::string& k) {
       for (int offset = 0; offset < rows*8; offset += tile_lanes/depth)
-        source << target << "[" << offset << "+wr][wk]=w[(oc+" << offset
+        source << "if(" << offset << "+wr<" << rows*8 << ")"
+               << target << "[" << offset << "+wr][wk]=w[(oc+" << offset
                << "+wr)*K+" << k << "+wk];";
     };
     const auto emit_input = [&](const char* target, const std::string& k) {
