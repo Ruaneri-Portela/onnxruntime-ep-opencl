@@ -2323,9 +2323,18 @@ void execute_conv2d(const DeviceInfo& device, const float* input,
       output_width % 4 == 0 && output_channels % 8 == 0 &&
       input_count <= UINT32_MAX && weight_count <= UINT32_MAX;
   const auto* gemm_setting = std::getenv("OPENCL_EP_GEMM");
+  const auto* spatial_min_k_setting = std::getenv("OPENCL_EP_SPATIAL_MIN_K");
+  // Deep 3x3 layers measured much faster with the sliding-window kernel;
+  // 4096 is K = input_channels * 9, i.e. 512 input channels.
+  const std::size_t spatial_min_k = spatial_min_k_setting
+      ? static_cast<std::size_t>(std::atoi(spatial_min_k_setting))
+      : 4096u;
+  const bool prefer_spatial =
+      spatial_shape && !device.quantized && spatial_min_k != 0 &&
+      weight_count / output_channels >= spatial_min_k;
   const bool use_gemm = !gemm_setting || (*gemm_setting == '1' ||
       (pointwise_tiled && *gemm_setting == 'p') || (spatial && *gemm_setting == 's'));
-  const bool gemm = device.resident && use_gemm &&
+  const bool gemm = device.resident && use_gemm && !prefer_spatial &&
       (spatial_shape || (pointwise_tiled && stride_height == 1 && !pad_top && !pad_left &&
                    batches == 1 && input_width == output_width && input_height == output_height)) &&
       input_channels % 8 == 0 && output_channels % 32 == 0 &&

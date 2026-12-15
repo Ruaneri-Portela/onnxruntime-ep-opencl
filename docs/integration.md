@@ -113,6 +113,12 @@ valor `auto` aplica o heurístico em qualquer GPU; sem a variável, ele só roda
 em GPUs com pelo menos 128 unidades de computação. O heurístico só divide as
 camadas que geram poucos workgroups.
 
+`OPENCL_EP_SPATIAL_MIN_K` define a profundidade (K = canais de entrada × 9)
+a partir da qual a janela deslizante é preferida ao GEMM nas Conv 3×3. O
+padrão é 4096 (512 canais de entrada); 0 desativa a preferência.
+Grafos quantizados nunca usam essa preferência, para preservar a paridade de
+arredondamento.
+
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.
 `OPENCL_EP_SPATIAL=0` desliga a especialização 3×3. As opções antigas

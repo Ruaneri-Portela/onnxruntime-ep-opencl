@@ -115,6 +115,11 @@ be served.
 on GPUs with at least 128 compute units. The heuristic only splits layers
 that launch few workgroups.
 
+`OPENCL_EP_SPATIAL_MIN_K` sets the depth (K = input channels × 9) from which
+the sliding-window kernel is preferred over GEMM for 3×3 Conv. The default is
+4096 (512 input channels); 0 disables the preference. Quantized graphs never
+use it, to preserve rounding parity.
+
 To investigate a regression use `OPENCL_EP_GEMM=0` (off), `p` (1×1), `s`
 (3×3), `1` (both); `OPENCL_EP_WIDE=0` restricts the tile to 32 channels.
 `OPENCL_EP_SPATIAL=0` disables the 3×3 specialization. The older options
