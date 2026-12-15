@@ -40,6 +40,7 @@ between processes may include clock variation.
 | Winograd F(2×2,3×3) | ratio 0.925 | 5 pairs on the RTX; ~8% slower, opt-in |
 | K=4 | 69.47 / 207.57 | More barriers than K=8; K=8 gave 59.71 / 196.37 |
 | 32 channel rows | 88.1 / 1036.9 | Register spilling; 16 rows gave 64.5 / 224.1 |
+| Dynamic Gemm/MatMul (JIT) | 49.4 / 99.6 | OCR control 52.2 / 98.9; within noise |
 | Elementwise chains | 43.85 / 84.87 | Control 37.21 / 87.82; opt-in |
 
 The RTX 3050 ran at 1740 MHz (max 2100) and 16–22 W under load, at

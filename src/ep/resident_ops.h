@@ -87,6 +87,42 @@ T attribute(const Ort::ConstNode& n, const char* name, T fallback) {
   return fallback;
 }
 
+// Gemm/MatMul kernel shared by the static capability path and the
+// runtime JIT used for dynamic shapes. Slots are [x, w, (b)].
+inline ResidentOp make_gemm_op(bool trans, std::size_t N, std::size_t K,
+                               bool bias) {
+  ResidentOp plan;
+  if (N == 0 || K == 0 || K > static_cast<std::size_t>(INT32_MAX) / N)
+    return plan;
+  plan.slots = {0, 1};
+  std::string args = "__global const float* x,__global const float* w,";
+  if (bias) {
+    args += "__global const float* b,";
+    plan.slots.push_back(2);
+  }
+  std::ostringstream body;
+  body << "uint N=" << N << ",K=" << K << ",r=i/N,c=i%N;float s=0;";
+  if (bias) body << "s=b[c];";
+  const char* vector_setting = std::getenv("OPENCL_EP_GEMM_VEC");
+  const bool vector_loads =
+      trans && K % 4 == 0 &&
+      (!vector_setting || std::string(vector_setting) != "0");
+  if (vector_loads) {
+    // Same FMA order as the scalar loop, with float4 loads.
+    body << "for(uint k=0;k<K;k+=256){float part=0.f;uint e=min(K,k+256u);"
+            "for(uint j=k;j<e;j+=4){float4 a4=vload4(0,x+r*K+j),w4=vload4(0,w+c*K+j);"
+            "part=fma(a4.s0,w4.s0,part);part=fma(a4.s1,w4.s1,part);"
+            "part=fma(a4.s2,w4.s2,part);part=fma(a4.s3,w4.s3,part);}s+=part;}y[i]=s;";
+  } else {
+    body << "for(uint k=0;k<K;k+=256){float part=0.f;"
+            "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
+         << (trans ? "c*K+j" : "j*N+c") << "],part);s+=part;}y[i]=s;";
+  }
+  plan.source = "__kernel void apply(" + args + "__global float* y){" +
+                "uint i=get_global_id(0);" + body.str() + "}";
+  return plan;
+}
+
 inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=false) {
   using Shape = std::vector<int64_t>;
   const auto op = n.GetOperatorType();
@@ -192,30 +228,12 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
     const bool trans = integer("transB",0)!=0;
     if (w.back()!=(trans?K:N) || w[w.size()-2]!=(trans?N:K) ||
         K>INT32_MAX/N || plan.shape[plan.shape.size()-2]!=x[x.size()-2]) return {};
-    args += "__global const float* w,";
-    plan.slots.push_back(1);
-    if (bias) {
-      if (in[2]==nullptr || shape(in[2])!=Shape{N} || type(in[2])!=fp) return {};
-      args += "__global const float* b,";
-      plan.slots.push_back(2);
-    }
-    body << "uint N=" << N << ",K=" << K << ",r=i/N,c=i%N;float s=0;";
-    if (bias) body << "s=b[c];";
-    const char* vector_setting = std::getenv("OPENCL_EP_GEMM_VEC");
-    const bool vector_loads =
-        trans && K % 4 == 0 &&
-        (!vector_setting || std::string(vector_setting) != "0");
-    if (vector_loads) {
-      // Same FMA order as the scalar loop, with float4 loads.
-      body << "for(uint k=0;k<K;k+=256){float part=0.f;uint e=min(K,k+256u);"
-              "for(uint j=k;j<e;j+=4){float4 a4=vload4(0,x+r*K+j),w4=vload4(0,w+c*K+j);"
-              "part=fma(a4.s0,w4.s0,part);part=fma(a4.s1,w4.s1,part);"
-              "part=fma(a4.s2,w4.s2,part);part=fma(a4.s3,w4.s3,part);}s+=part;}y[i]=s;";
-    } else {
-      body << "for(uint k=0;k<K;k+=256){float part=0.f;"
-              "for(uint j=k;j<min(K,k+256u);++j)part=fma(x[r*K+j],w["
-           << (trans?"c*K+j":"j*N+c") << "],part);s+=part;}y[i]=s;";
-    }
+    if (bias && (in[2]==nullptr || shape(in[2])!=Shape{N} || type(in[2])!=fp)) return {};
+    auto gemm_plan = make_gemm_op(trans, static_cast<std::size_t>(N),
+                                  static_cast<std::size_t>(K), bias);
+    if (gemm_plan.source.empty()) return {};
+    plan.source = std::move(gemm_plan.source);
+    plan.slots = std::move(gemm_plan.slots);
   } else if (op=="GridSample") {
     if (x!=Shape{1,1,32,100} || in.size()!=2 || type(in[1])!=fp || shape(in[1])!=Shape{1,32,100,2} ||
         text("padding_mode")!="border" || text("mode")!="bilinear" || integer("align_corners",0)!=1) return {};
@@ -280,8 +298,9 @@ inline ResidentOp make_resident_op(const Ort::ConstNode& n, bool requantize=fals
       }
     )";
   } else return {};
-  plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
-      "* y){uint i=get_global_id(0);"+body.str()+"}";
+  if (plan.source.empty())
+    plan.source="#pragma OPENCL FP_CONTRACT OFF\n__kernel void apply("+args+"__global "+result+
+        "* y){uint i=get_global_id(0);"+body.str()+"}";
   if (op=="QuantizeLinear" || op=="GlobalAveragePool") {
     // Correct reciprocal rounding on devices without correctly-rounded divide.
     plan.source=R"(

@@ -104,6 +104,9 @@ quantizados. Ver [análise e resultado](winograd.md).
 `OPENCL_EP_CHAIN=1` funde cadeias de até 4 nós elementwise consecutivos
 (Add/Sub/Mul/Div/Tanh/Sigmoid/Relu/Sqrt) de mesmo formato em um kernel.
 Desligado por padrão: mais lento na RTX e levemente melhor na Iris.
+`OPENCL_EP_DYNAMIC=0` desativa a especialização JIT de Gemm/MatMul com formas
+dinâmicas. Ela compila o kernel na primeira execução de cada forma real e o
+reutiliza nas seguintes; é o que permite atender os subgrafos `If` do OCR.
 
 Para investigar uma regressão use `OPENCL_EP_GEMM=0` (desligado), `p` (1×1),
 `s` (3×3), `1` (ambos); `OPENCL_EP_WIDE=0` restringe o tile a 32 canais.

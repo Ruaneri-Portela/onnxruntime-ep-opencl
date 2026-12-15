@@ -1018,9 +1018,117 @@ static void read_host_metadata(const opencl_ep::DeviceInfo& device,
   }
 }
 
+// Structural Gemm/MatMul support independent of concrete dimensions, so the
+// kernel can be specialized at run time when shapes are dynamic.
+static bool dynamic_gemm_enabled() {
+  const char* setting = std::getenv("OPENCL_EP_DYNAMIC");
+  return setting == nullptr || std::string(setting) != "0";
+}
+
+static bool dynamic_gemm_node(const Ort::ConstNode& node) {
+  const auto op = node.GetOperatorType();
+  if ((op != "Gemm" && op != "MatMul") ||
+      (!node.GetDomain().empty() && node.GetDomain() != "ai.onnx"))
+    return false;
+  const auto inputs = node.GetInputs();
+  const auto outputs = node.GetOutputs();
+  if (inputs.size() < 2 || inputs.size() > 3 || outputs.empty() ||
+      !outputs[0] || !inputs[0] || !inputs[1] ||
+      inputs[0].GetName() == inputs[1].GetName())
+    return false;
+  const auto tensor = [](const Ort::ConstValueInfo& value, size_t* rank) {
+    const auto info = value.TypeInfo().GetTensorTypeAndShapeInfo();
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+      return false;
+    *rank = info.GetShape().size();
+    return true;
+  };
+  size_t x_rank = 0, w_rank = 0;
+  if (!tensor(inputs[0], &x_rank) || !tensor(inputs[1], &w_rank) ||
+      (x_rank != 2 && x_rank != 3) || (w_rank != 2 && w_rank != 3))
+    return false;
+  if (opencl_ep::attribute(node, "transA", int64_t{0}) != 0 ||
+      opencl_ep::attribute(node, "alpha", 1.0f) != 1.0f ||
+      opencl_ep::attribute(node, "beta", 1.0f) != 1.0f)
+    return false;
+  if (op == "MatMul") return inputs.size() == 2;
+  if (inputs.size() != 3 || !inputs[2]) return false;
+  size_t b_rank = 0;
+  return tensor(inputs[2], &b_rank) && b_rank == 1;
+}
+
 struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
   opencl_ep::ResidentOp extra;
   std::unique_ptr<ResidentConvConstants> constants;
+  // Runtime-specialized Gemm/MatMul for dynamic shapes.
+  bool dynamic_gemm{};
+  bool gemm_trans{};
+  bool gemm_bias{};
+  std::vector<size_t> gemm_slots;
+  std::mutex dynamic_mutex;
+  std::unordered_map<std::string, opencl_ep::ResidentOp> dynamic_plans;
+
+  OrtStatus* run_dynamic_gemm(Ort::KernelContext& context) {
+    const auto x = context.GetInput(gemm_slots[0]);
+    const auto w = context.GetInput(gemm_slots[1]);
+    const auto x_info = x.GetTensorTypeAndShapeInfo();
+    const auto w_info = w.GetTensorTypeAndShapeInfo();
+    constexpr auto fp = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    if (x_info.GetElementType() != fp || w_info.GetElementType() != fp)
+      return status(api, ORT_INVALID_ARGUMENT,
+                    "OpenCL dynamic Gemm requires FP32 tensors");
+    const auto x_shape = x_info.GetShape();
+    const auto w_shape = w_info.GetShape();
+    const auto matrix = [](const std::vector<int64_t>& s) {
+      return s.size() == 2 || (s.size() == 3 && s[0] == 1);
+    };
+    if (!matrix(x_shape) || !matrix(w_shape))
+      return status(api, ORT_INVALID_ARGUMENT,
+                    "OpenCL dynamic Gemm requires matrix inputs");
+    const int64_t rows = x_shape[x_shape.size() - 2];
+    const int64_t depth = x_shape.back();
+    const int64_t columns =
+        gemm_trans ? w_shape[w_shape.size() - 2] : w_shape.back();
+    if (rows <= 0 || depth <= 0 || columns <= 0 ||
+        w_shape.back() != (gemm_trans ? depth : columns) ||
+        w_shape[w_shape.size() - 2] != (gemm_trans ? columns : depth))
+      return status(api, ORT_INVALID_ARGUMENT,
+                    "OpenCL dynamic Gemm shape mismatch");
+    if (gemm_bias) {
+      const auto b = context.GetInput(gemm_slots[2]);
+      const auto b_info = b.GetTensorTypeAndShapeInfo();
+      if (b_info.GetElementType() != fp ||
+          b_info.GetShape() != std::vector<int64_t>{columns})
+        return status(api, ORT_INVALID_ARGUMENT,
+                      "OpenCL dynamic Gemm bias mismatch");
+    }
+    const std::string key = std::to_string(rows) + "x" +
+                            std::to_string(columns) + "x" +
+                            std::to_string(depth) + (gemm_bias ? "b" : "");
+    opencl_ep::ResidentOp plan;
+    {
+      std::lock_guard<std::mutex> lock(dynamic_mutex);
+      auto found = dynamic_plans.find(key);
+      if (found == dynamic_plans.end()) {
+        plan = opencl_ep::make_gemm_op(gemm_trans,
+                                       static_cast<std::size_t>(columns),
+                                       static_cast<std::size_t>(depth),
+                                       gemm_bias);
+        if (plan.source.empty())
+          return status(api, ORT_INVALID_ARGUMENT,
+                        "OpenCL dynamic Gemm is unsupported");
+        plan.shape = {rows, columns};
+        plan.global =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns);
+        plan.slots = gemm_slots;
+        found = dynamic_plans.emplace(key, std::move(plan)).first;
+      }
+      plan = found->second;
+    }
+    plan.run(device, context);
+    return nullptr;
+  }
+
   ElementwiseComputeInfo(const OrtApi& api_in, opencl_ep::DeviceInfo device_in,
                          opencl_ep::ElementwiseOp op_in)
       : OrtNodeComputeInfo{},
@@ -1052,6 +1160,7 @@ struct ElementwiseComputeInfo final : OrtNodeComputeInfo {
         self->extra.run(self->device, context);
         return nullptr;
       }
+      if (self->dynamic_gemm) return self->run_dynamic_gemm(context);
       const bool unary = self->op == opencl_ep::ElementwiseOp::Sigmoid ||
                           self->silu ||
                           self->maxpool || self->resize || self->softmax ||
@@ -2277,7 +2386,9 @@ OrtStatus* ORT_API_CALL OpenClEp::get_capability(
                          ew_output_shape) ||
           concat_node(node, concat_axis, concat_inputs, concat_axis_lengths,
                       concat_output) ||
-          is_pool || (ep.device_.resident && opencl_ep::make_resident_op(node).global);
+          is_pool || (ep.device_.resident && opencl_ep::make_resident_op(node).global) ||
+          (ep.device_.resident && dynamic_gemm_enabled() && dynamic_gemm_node(node) &&
+           opencl_ep::make_resident_op(node).global == 0);
       if (!supported && std::getenv("OPENCL_EP_TRACE"))
         std::fprintf(stderr, "Rejected %s %s\n", node.GetOperatorType().c_str(), node.GetName().c_str());
       if (supported) {
@@ -2368,6 +2479,30 @@ OrtStatus* ORT_API_CALL OpenClEp::compile(
           infos[i] = info.release();
           continue;
         }
+      }
+      if (ep.device_.resident && nodes.size() == 1 &&
+          dynamic_gemm_enabled() && dynamic_gemm_node(nodes[0]) &&
+          opencl_ep::make_resident_op(nodes[0]).global == 0) {
+        const auto node_inputs = nodes[0].GetInputs();
+        const auto inputs = Ort::ConstNode(fused_nodes[i]).GetInputs();
+        const auto slot = [&](const std::string& name) -> size_t {
+          for (size_t j = 0; j < inputs.size(); ++j)
+            if (inputs[j].GetName() == name) return j;
+          throw std::runtime_error("Missing dynamic Gemm input: " + name);
+        };
+        auto info =
+            std::make_unique<ElementwiseComputeInfo>(ep.api_, ep.device_, op);
+        info->dynamic_gemm = true;
+        info->gemm_trans =
+            opencl_ep::attribute(nodes[0], "transB", int64_t{0}) != 0;
+        info->gemm_bias =
+            node_inputs.size() == 3 && node_inputs[2] != nullptr;
+        info->gemm_slots = {slot(node_inputs[0].GetName()),
+                            slot(node_inputs[1].GetName())};
+        if (info->gemm_bias)
+          info->gemm_slots.push_back(slot(node_inputs[2].GetName()));
+        infos[i] = info.release();
+        continue;
       }
       std::vector<int64_t> silu_shape;
       const Ort::ConstNode* conv_silu_conv = nullptr;
