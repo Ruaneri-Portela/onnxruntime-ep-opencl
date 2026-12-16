@@ -1,133 +1,131 @@
-# Diário de otimização
+# Optimization log
 
-[English version](iterations.en.md)
+[English](iterations.md) · [Português (Brasil)](iterations.pt-BR.md)
 
-[Resultados atuais](yolo-performance.md) · [Gráfico](yolo-performance-history.svg)
+[Current results](yolo-performance.md) · [Chart](yolo-performance-history.svg)
 
-Tempos em ms no formato RTX / Iris. Cada linha é uma rodada ou conjunto
-identificado; diferenças entre processos podem incluir variação de clocks.
+Times in ms as RTX / Iris. Each row is one identified run or set; differences
+between processes may include clock variation.
 
-| YOLO FP32 | RTX / Iris | Observação |
+| YOLO FP32 | RTX / Iris | Note |
 |---|---:|---|
-| Staging por callback | 815,26 / 1036,36 | Controle local; 376 uploads e 293 leituras no perfil anterior |
-| Buffers residentes | 228,93 / 650,79 | 1 upload e 4 leituras; WebGPU 102,82 / 293,21 |
-| Conv 3×3 com janela deslizante | 98,71 / 354,38 | Mesmos 278 kernels |
-| Conv 1×1 linear de 8 canais | 129,00 / 345,08 | Experimento; WebGPU 76,55 / 318,08 |
-| GEMM implícita | 113,59 / 281,01 | Memória local, tile 32 × 64 |
-| GEMM só 1×1 | 143,39 / 338,32 | Variação de carga elevada |
-| GEMM só 3×3 | 159,77 / 329,38 | Idem |
-| GEMM ambas | 88,76 / 270,61 | Repetição |
-| GEMM desligada | 95,52 / 355,14 | Controle |
-| GEMM 64 × 64 | 80,59 / 243,27 | WebGPU 170,53 / 292,53; só 5 medições |
-| Acessos vetoriais A1, A2 | 77,36 / 231,02; 79,05 / 237,92 | 20 por rodada; WebGPU 75,11 / 268,23 e 75,23 / 268,63 |
-| Runner de modelos | 76,38 / 227,10 | Novo runner com entrada Misa |
-| Bias após a soma | 75,57 / — | Diagnóstico NVIDIA |
-| GEMM em entradas ímpares | 61,27 / 173,54 | Primeira bateria após ajuste |
-| Cache de kernels | 65,76 / 181,46 | Continua experimental |
-| Repetição após ajuste LSTM | 63,08 / 201,15 | LSTM não é usado pelo YOLO |
-| Bateria de 20 A1, A2 | 67,01 / 185,07; 67,90 / 199,78 | WebGPU 81,24 / 320,02 e 95,70 / 324,93 |
-| Release, antes do cache de pesos | 67,28 / 186,00 | 20 inferências |
-| Release, após o cache | 66,73 / 186,55 | Controle FP32 |
-| ABBA Release K=8 | 66,90 / 190,83; 99,33 / 200,10 | WebGPU 82,17 / 326,18 e 81,21 / 336,66 |
-| K=8, 16, 32 | 74,05 / 185,56; 66,00 / 189,54; 64,77 / 242,84 | 5 inferências por teste |
-| K=16, 8 | 62,55 / 199,73; 109,24 / 188,59 | K=32 regressivo na Iris |
-| ABBA Release K=16 RTX e K=8 Iris | 91,57 / 191,28; 69,16 / 189,07 | Resultado curto, alta variância |
-| Protocolo 20+100, K=8 | 74,05 / 171,30 | WebGPU 83,75 / 279,62; [comparação anterior](yolo-performance.md) |
-| 16 linhas de canais | 52,64 / 164,79 | Padrão NVIDIA; 8 linhas na Intel; bateria completa |
-| 128 posições × 256 lanes | ~126 / 191 | Pior que 64 posições; não adotado |
-| Duplo buffer em memória local | ~55,5 / ~188 | Neutro dentro do ruído; `OPENCL_EP_PIPELINE=0` por padrão |
-| Cargas float4 no Gemm/MatMul | ~41,6 / — | A/B 41,6 vs 43,75 ms; dentro do ruído, mantido |
-| Winograd F(2×2,3×3) | razão 0,925 | 5 pares na RTX; ~8% mais lento, opt-in |
-| K=4 | 69,47 / 207,57 | Mais barreiras que K=8; K=8 deu 59,71 / 196,37 |
-| K=16/32 na RTX 5090 | 26,4 / 27,2 | K=8 deu 31,9 ms; não adotado pelo defeito de driver do K=16 |
-| K=16 + duplo buffer na 3050 | 83,4 e falha | ~11% mais rápido, mas falhou na repetição; K=8 deu 93,9 |
-| K=16, campanha de reprodução | ~115 inferências até falhar | `download failed: -5`, nvlddmkm 153, nó 194 = Conv 56 + SiLU [1,512,20,20] |
-| K=16 com exceção para 512 canais em P≤400 | 3.450 inferências sem falha | Protocolo 20+100: +6,4% na RTX e -2,2% na Iris; não promovido |
-| 32 posições × 64 lanes | 140,1 / 244,3 | Mais workgroups, mas pior: 96,0 / 201,2 com 64 posições |
-| Split-K forçado (4) | 133,3 / 259,7 | Pior que sem split: 91,5 / 204,9 |
-| Split-K automático na RTX 5090 | 15,6–18,6 | Sem split: 31,1; S=4 fixo: 23,4–24,4 |
-| Split-K automático na 3050/Iris | 89,0 / 188,8 | Controle 92,5 / 197,2; ~4–5%, dentro do ruído |
-| Alvo do split-K automático (16/64/256) | 101,6 / 101,9 / 109,1 | Controle 102,5 na RTX; sem ganho ajustável |
-| Autotuner por camada | 103,2 / — | Controle 98,7 na RTX; ~5% pior, revertido |
-| Janela deslizante para K≥4096 | 106,0 / 203,6 | Em estado lento deu 31% / 37%; no estado normal, isolado, -1,5% / 0% |
-| Janela deslizante por poucos workgroups | -18,5% na RTX | Pior que o GEMM; opt-in e não adotado |
-| Protocolo 20+100 pareado, auto | 98,7 / 191,6 | Controle 100,7 / 201,6; ~2% e ~5%, não promovido |
-| 32 linhas de canal | 88,1 / 1036,9 | Spill de registradores; 16 linhas deu 64,5 / 224,1 |
-| Gemm/MatMul dinâmicos (JIT) | 49,4 / 99,6 | Controle 52,2 / 98,9 no OCR; dentro do ruído |
-| Conv dinâmico (JIT) | 60,2 / 95,9 | Controle 61,4 / 95,0 no OCR; dentro do ruído |
-| Cadeias elementwise | 43,85 / 84,87 | Controle 37,21 / 87,82; opt-in |
+| Per-callback staging | 815.26 / 1036.36 | Local control; 376 uploads and 293 reads in the earlier profile |
+| Resident buffers | 228.93 / 650.79 | 1 upload and 4 reads; WebGPU 102.82 / 293.21 |
+| Conv 3×3 with sliding window | 98.71 / 354.38 | Same 278 kernels |
+| Linear 8-channel Conv 1×1 | 129.00 / 345.08 | Experiment; WebGPU 76.55 / 318.08 |
+| Implicit GEMM | 113.59 / 281.01 | Local memory, 32 × 64 tile |
+| GEMM 1×1 only | 143.39 / 338.32 | High load variation |
+| GEMM 3×3 only | 159.77 / 329.38 | Same |
+| GEMM both | 88.76 / 270.61 | Repeat |
+| GEMM off | 95.52 / 355.14 | Control |
+| GEMM 64 × 64 | 80.59 / 243.27 | WebGPU 170.53 / 292.53; only 5 measurements |
+| Vector accesses A1, A2 | 77.36 / 231.02; 79.05 / 237.92 | 20 per run; WebGPU 75.11 / 268.23 and 75.23 / 268.63 |
+| Model runner | 76.38 / 227.10 | New runner with the Misa input |
+| Bias after the sum | 75.57 / — | NVIDIA diagnostic |
+| GEMM on odd inputs | 61.27 / 173.54 | First suite after the fix |
+| Kernel cache | 65.76 / 181.46 | Still experimental |
+| Repeat after LSTM fix | 63.08 / 201.15 | YOLO does not use LSTM |
+| 20-run suite A1, A2 | 67.01 / 185.07; 67.90 / 199.78 | WebGPU 81.24 / 320.02 and 95.70 / 324.93 |
+| Release, before weight cache | 67.28 / 186.00 | 20 inferences |
+| Release, after cache | 66.73 / 186.55 | FP32 control |
+| ABBA Release K=8 | 66.90 / 190.83; 99.33 / 200.10 | WebGPU 82.17 / 326.18 and 81.21 / 336.66 |
+| K=8, 16, 32 | 74.05 / 185.56; 66.00 / 189.54; 64.77 / 242.84 | 5 inferences per test |
+| K=16, 8 | 62.55 / 199.73; 109.24 / 188.59 | K=32 regressed on the Iris |
+| ABBA Release K=16 RTX and K=8 Iris | 91.57 / 191.28; 69.16 / 189.07 | Short run, high variance |
+| 20+100 protocol, K=8 | 74.05 / 171.30 | WebGPU 83.75 / 279.62; [earlier comparison](yolo-performance.md) |
+| 16 channel rows | 52.64 / 164.79 | NVIDIA default; 8 rows on Intel; full suite |
+| 128 positions × 256 lanes | ~126 / 191 | Worse than 64 positions; not adopted |
+| Double-buffered local memory | ~55.5 / ~188 | Neutral within noise; `OPENCL_EP_PIPELINE=0` by default |
+| float4 loads in Gemm/MatMul | ~41.6 / — | A/B 41.6 vs 43.75 ms; within noise, kept |
+| Winograd F(2×2,3×3) | ratio 0.925 | 5 pairs on the RTX; ~8% slower, opt-in |
+| K=4 | 69.47 / 207.57 | More barriers than K=8; K=8 gave 59.71 / 196.37 |
+| K=16/32 on the RTX 5090 | 26.4 / 27.2 | K=8 gave 31.9 ms; not adopted because of the K=16 driver fault |
+| K=16 + double buffer on the 3050 | 83.4 and a failure | ~11% faster, but failed on repeat; K=8 gave 93.9 |
+| K=16 reproduction campaign | ~115 inferences before failing | `download failed: -5`, nvlddmkm 153, node 194 = Conv 56 + SiLU [1,512,20,20] |
+| K=16 with a 512-channel P≤400 exception | 3,450 inferences without failure | 20+100 protocol: +6.4% on the RTX and -2.2% on the Iris; not promoted |
+| 32 positions × 64 lanes | 140.1 / 244.3 | More workgroups but worse: 96.0 / 201.2 with 64 positions |
+| Forced split-K (4) | 133.3 / 259.7 | Worse than no split: 91.5 / 204.9 |
+| Automatic split-K on the RTX 5090 | 15.6–18.6 | No split: 31.1; fixed S=4: 23.4–24.4 |
+| Automatic split-K on the 3050/Iris | 89.0 / 188.8 | Control 92.5 / 197.2; ~4–5%, within noise |
+| Auto split-K target (16/64/256) | 101.6 / 101.9 / 109.1 | Control 102.5 on the RTX; no tunable gain |
+| Per-layer autotuner | 103.2 / — | Control 98.7 on the RTX; ~5% worse, reverted |
+| Sliding window for K≥4096 | 106.0 / 203.6 | Throttled state gave 31% / 37%; normal state, isolated, -1.5% / 0% |
+| Sliding window for few workgroups | -18.5% on the RTX | Worse than GEMM; opt-in, not adopted |
+| Paired 20+100 protocol, auto | 98.7 / 191.6 | Control 100.7 / 201.6; ~2% and ~5%, not promoted |
+| 32 channel rows | 88.1 / 1036.9 | Register spilling; 16 rows gave 64.5 / 224.1 |
+| Dynamic Gemm/MatMul (JIT) | 49.4 / 99.6 | OCR control 52.2 / 98.9; within noise |
+| Dynamic Conv (JIT) | 60.2 / 95.9 | OCR control 61.4 / 95.0; within noise |
+| Elementwise chains | 43.85 / 84.87 | Control 37.21 / 87.82; opt-in |
 
-| Instrumentação de host | 63,0 ms de program_for | Inclui a compilação única da 1ª inferência; em regime é pequeno |
+| Host instrumentation | 63.0 ms in program_for | Includes one-time compilation of the first inference; small in steady state |
 
-A RTX 3050 operou a 1740 MHz (máximo 2100) e 16–22 W sob carga, com
-59–64 °C. A variação entre processos chegou a dezenas de por cento em OCR e
-YOLO, então comparações A/B na mesma rodada são mais confiáveis que números
-absolutos de execuções distantes.
-| K=16 com 16 linhas | 49,57 / — | ~8% melhor, mas o K=16 já falhou numa rodada longa |
-| Protocolo 20+100 final | 58,80 / 190,89 | WebGPU 88,59 / 305,39; [guia](guide.md) |
+The RTX 3050 ran at 1740 MHz (max 2100) and 16–22 W under load, at
+59–64 °C. Process-to-process variation reached tens of percent in OCR and
+YOLO, so same-run A/B comparisons are more reliable than absolute numbers
+from distant runs.
+| K=16 with 16 rows | 49.57 / — | ~8% better, but K=16 already failed a long run |
+| Final 20+100 protocol | 58.80 / 190.89 | WebGPU 88.59 / 305.39; [guide](guide.md) |
 
-### Modelo unificado no TraceCapture
+### Unified model in TraceCapture
 
-| Etapa | RTX / Iris | Observação |
+| Stage | RTX / Iris | Note |
 |---|---:|---|
-| OpenCL, 100 frames | 176,24 / 241,50 | p50 143,11 / 239,16; 889 nós no EP |
-| CPU, 100 frames | 338,42 | p50 312,67; mesma referência para as duas GPUs |
-| Detecções | 613 / 613 / 613 | OpenCL RTX, OpenCL Iris e CPU coincidem |
+| OpenCL, 100 frames | 176.24 / 241.50 | p50 143.11 / 239.16; 889 nodes in the EP |
+| CPU, 100 frames | 338.42 | p50 312.67; same reference for both GPUs |
+| Detections | 613 / 613 / 613 | OpenCL RTX, OpenCL Iris and CPU match |
 
-Para aceitar o grafo unificado, o runtime passou a alocar um buffer mínimo
-para tensores vazios (estado inicial `T=0`), a preparar tensores de host nas
-fronteiras (Transpose, elementwise e operações residentes), a ignorar
-despachos com work size zero e a corrigir a rejeição de buffers vazios nas
-transferências. O plugin também passou a linkar `libstdc++`, `libgcc` e
-`libwinpthread` estaticamente, pois o `LoadLibraryExW` da aplicação não
-procura o runtime MinGW no `PATH`.
+To accept the unified graph, the runtime now allocates a minimum buffer for
+empty tensors (initial `T=0` state), stages host tensors at boundaries
+(Transpose, elementwise and resident operations), skips zero-work dispatches
+and accepts empty buffers in transfers. The plugin also links `libstdc++`,
+`libgcc` and `libwinpthread` statically, because the application's
+`LoadLibraryExW` does not search the MinGW runtime on `PATH`.
 
-### OCR e INT8
+### OCR and INT8
 
-O diagnóstico expôs intermediários em cópias temporárias dos modelos. Uma
-diferença de arredondamento em AveragePool mudava a quantização posterior.
-Foram ajustadas a ordem das somas em colunas, acumulações em blocos,
-aplicação do bias e divisão com correção de resíduo por FMA.
-Os benchmarks com erro numérico não contam como ganho.
+Diagnostics exposed intermediates in temporary copies of the models. A
+rounding difference in AveragePool changed later quantization. The column sum
+order, blocked accumulations, bias application and residue-corrected FMA
+division were adjusted. Benchmarks with numeric error do not count as gains.
 
-| Etapa | Vertical FP32 | Vertical INT8 | YOLO INT8 |
+| Stage | Vertical FP32 | Vertical INT8 | YOLO INT8 |
 |---|---:|---:|---:|
-| Antes da correção final Intel | 40,81 / 79,28 | 46,97 / 91,90 | 121,29 / falhou |
-| Q/DQ e cache | 54,32 / 81,46 | 55,99 / 86,80 | 167,80 / 329,44 |
-| Projeções LSTM paralelas | 37,38 / 78,91 | 42,96 / 75,64 | 137,06 / 318,79 |
-| Sem duplicação de DQ, 20 medições | 36,89 / 67,69 | 46,05 / 81,13 | 135,95 / 316,68 |
-| Release sem cache de pesos | 37,90 / 71,93 | 41,27 / 91,56 | 190,47 / 328,57 |
-| Release com cache de pesos | 36,23 / 67,39 | 37,28 / 67,27 | 114,33 / 360,43 |
+| Before the final Intel fix | 40.81 / 79.28 | 46.97 / 91.90 | 121.29 / failed |
+| Q/DQ and cache | 54.32 / 81.46 | 55.99 / 86.80 | 167.80 / 329.44 |
+| Parallel LSTM projections | 37.38 / 78.91 | 42.96 / 75.64 | 137.06 / 318.79 |
+| No DQ duplication, 20 measurements | 36.89 / 67.69 | 46.05 / 81.13 | 135.95 / 316.68 |
+| Release without weight cache | 37.90 / 71.93 | 41.27 / 91.56 | 190.47 / 328.57 |
+| Release with weight cache | 36.23 / 67.39 | 37.28 / 67.27 | 114.33 / 360.43 |
 
-No horizontal, o Release mediu 36,10 / 67,02 em FP32 e 38,54 / 77,49
-em INT8 antes do cache. Depois: 40,51 / 68,30 e 37,42 / 70,55.
-O cache remove 284 despachos no YOLO INT8 e 72 em cada OCR INT8. Na Iris,
-o tempo do YOLO INT8 aumentou nessa comparação; não se pode inferir ganho
-de latência apenas pela redução de comandos. Para repetir com menor consumo
-de memória: `OPENCL_EP_DECODE_ONCE=0` e `benchmark_assets.ps1 -OnlyInt8`.
+On the horizontal model, the Release measured 36.10 / 67.02 in FP32 and
+38.54 / 77.49 in INT8 before the cache. Afterwards: 40.51 / 68.30 and
+37.42 / 70.55. The cache removes 284 dispatches from YOLO INT8 and 72 from
+each OCR INT8. On the Iris, YOLO INT8 got slower in that comparison; latency
+gains cannot be inferred from fewer commands alone. To repeat with lower
+memory use: `OPENCL_EP_DECODE_ONCE=0` and `benchmark_assets.ps1 -OnlyInt8`.
 
-O número de kernels caiu de 1.780 para 1.382 no YOLO quantizado. O perfil
-OCR passou de 839 para 841 kernels FP32 com duas preparações LSTM e de
-1.020 para 990 no INT8 após remover a duplicação de DQ. O número de comandos
-por si só não determina a latência.
+The kernel count dropped from 1,780 to 1,382 in quantized YOLO. The OCR
+profile went from 839 to 841 FP32 kernels with two LSTM preparations, and
+from 1,020 to 990 in INT8 after removing DQ duplication. Command count alone
+does not determine latency.
 
-### Falha do tile K=16 na NVIDIA
+### K=16 tile fault on NVIDIA
 
-Com K=16 na RTX, a leitura falhou após 300 inferências aquecidas
-(`OpenCL resident download failed: -5`). O log do Windows registrou
-`Graphics SM Warp Exception ... Illegal Instruction Encoding` no
-`nvlddmkm`. O tile foi revertido para K=8 e o protocolo de 800 inferências
-passou. [Saída incompleta](guide-k16-incomplete.txt) preservada; causa não
-isolada entre tile, driver e carga.
+With K=16 on the RTX, the read failed after 300 warmed inferences
+(`OpenCL resident download failed: -5`). The Windows log recorded
+`Graphics SM Warp Exception ... Illegal Instruction Encoding` in
+`nvlddmkm`. The tile was reverted to K=8 and the 800-inference protocol
+passed. [Incomplete output](guide-k16-incomplete.txt) preserved; cause not
+isolated between tile, driver and load.
 
 ### Winograd
 
-Análise em [winograd.md](winograd.md): a razão FMA/leitura local do F(2,3)
-simples fica abaixo do GEMM atual, e a transformada dos pesos adicionaria
-memória de dispositivo. Fica registrado como projeto separado.
+Analysis in [winograd.en.md](winograd.md): the FMA/local-read ratio of
+simple F(2,3) is below the current GEMM, and the weight transform would add
+device memory. Recorded as a separate project.
 
-### Arquivo anterior ao modo residente
+### Archive from before resident mode
 
-- [Primeiro plugin](archive/first-plugin.md)
-- [Relatório histórico de operadores, testes e staging](archive/host-staging.md)
-- [Gráfico das primeiras iterações](archive/yolo-performance-history.svg)
+- [First plugin](archive/first-plugin.md)
+- [Historical operator, test and staging report](archive/host-staging.md)
+- [Chart of the first iterations](archive/yolo-performance-history.svg)

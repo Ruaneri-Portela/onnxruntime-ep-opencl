@@ -1,28 +1,30 @@
-# OpenCL Execution Provider para ONNX Runtime
+# OpenCL Execution Provider for ONNX Runtime
 
-[English version](README.en.md)
+[English](README.md) · [Português (Brasil)](README.pt-BR.md)
 
-Plugin experimental para **ORT 1.32.0 pré-compilado**, Windows x64 e OpenCL 1.2.
-Cada sessão usa uma GPU. A bateria cobre YOLO, OCR vertical e OCR horizontal
-em FP32 e com quantização Q/DQ, na RTX 3050 Laptop e na Iris Xe.
+Experimental plugin for **prebuilt ORT 1.32.0**, Windows x64 and OpenCL 1.2.
+Each session uses one GPU. The suite covers YOLO, vertical OCR and horizontal
+OCR in FP32 and with Q/DQ quantization, on the RTX 3050 Laptop and the Iris Xe.
 
-| Objetivo | Documento |
+| Goal | Document |
 |---|---|
-| Configurar o EP na aplicação | [Integração e memória](docs/integration.md) |
-| Conferir operadores, formas e restrições | [Matriz dos modelos](docs/models.md) |
-| Reproduzir os testes e comparar com WebGPU | [Desempenho e validação](docs/yolo-performance.md) |
-| Consultar a evolução | [Gráfico](docs/yolo-performance-history.svg) · [Experimentos](docs/iterations.md) |
-| Auditar os marcos M0–M7 e repetir o protocolo 20+100 | [Checklist do guia](docs/guide.md) |
-| Entender por que Winograd ainda não foi adotado | [Análise de Winograd](docs/winograd.md) |
-| Estudar os microprogramas GPU independentes | [Arquitetura dos kernels](docs/kernel-architecture.md) · [Fontes](src/kernels/README.md) |
-| Otimizar GPUs AMD legadas (TeraScale/VLIW5) | [Roadmap TeraScale](docs/amd-terascale-legacy.md) |
+| Configure the EP in an application | [Integration and memory](docs/integration.md) |
+| Check operators, shapes and restrictions | [Model matrix](docs/models.md) |
+| Reproduce the tests and compare with WebGPU | [Performance and validation](docs/yolo-performance.md) |
+| Follow the evolution | [Chart](docs/yolo-performance-history.svg) · [Experiments](docs/iterations.md) |
+| Audit milestones M0–M7 and repeat the 20+100 protocol | [Guide checklist](docs/guide.md) |
+| Understand why Winograd is not adopted yet | [Winograd analysis](docs/winograd.md) |
+| Read the complete documentation index | [Documentation](docs/README.md) |
+| Validate Apple Silicon | [macOS validation](docs/opencl-validation.md) |
+| Study kernel optimization | [Packed weights and LSTM](docs/kernel-optimization.md) · [Tuning and microbenchmarks](docs/kernel-tuning.md) |
+| Optimize legacy AMD GPUs | [TeraScale roadmap](docs/amd-terascale-legacy.md) |
 
-## Build no Windows
+## Windows build
 
-Execute na raiz `onnxruntime-ep-opencl` em PowerShell. Requisitos: driver
-OpenCL de cada fabricante, CMake, Ninja, toolchain C++17 e import library
-OpenCL. Estes são os caminhos usados na máquina de teste. O SDK CUDA fornece
-apenas os headers OpenCL neste exemplo.
+Run from the `onnxruntime-ep-opencl` root in PowerShell. Requirements: each
+vendor's OpenCL driver, CMake, Ninja, a C++17 toolchain and the OpenCL import
+library. These are the paths used on the test machine. The CUDA SDK provides
+only the OpenCL headers in this example.
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
@@ -35,34 +37,35 @@ cmake --install build --prefix build/stage
 .\build\opencl_ep_probe.exe --list
 ```
 
-O plugin gerado pelo MinGW é `build\libonnxruntime_providers_opencl.dll`.
-Ele é linkado estaticamente contra o runtime do GCC, então não exige DLLs do
-MinGW ao lado da aplicação. O probe enumera dispositivos; a validação de
-placement é feita pelo ORT.
+The MinGW plugin is `build\libonnxruntime_providers_opencl.dll`. It links the
+GCC runtime statically, so no MinGW DLLs are needed next to the application.
+The probe enumerates devices; ORT performs placement validation.
 
-## Primeira execução
+## First run
 
 ```powershell
-# Gere o tensor se ainda não existir. Para reproduzir os números, use esta cena:
+# Generate the tensor if it does not exist yet. To reproduce the numbers, use this scene:
 .\tests\prepare_yolo_image.ps1 `
   -ImagePath ..\onnxruntime-ep-v3d\third_party\V3DLib\Examples\RayTracing\reference.png `
   -OutputPath .\build\yolo_render_input.f32
 
-# Uma sessão por GPU; para testar só uma, use -Vendors 10de ou -Vendors 8086.
+# One session per GPU; to test only one, use -Vendors 10de or -Vendors 8086.
 .\tests\benchmark_assets.ps1 -Assets E:\Misa\models\assets -Int8
 ```
 
-O script ativa `OPENCL_EP_RESIDENT=1`, desativa padrões de memória e proíbe
-fallback CPU. Sem a variável, o plugin usa o caminho legado com staging.
-Para os arquivos testados, prefira os modelos FP32 quando a prioridade for
-latência. Os arquivos INT8 são menores, mas ainda usam convoluções FP32.
+The script sets `OPENCL_EP_RESIDENT=1`, disables memory patterns and forbids
+CPU fallback. Without the variable, the plugin uses the legacy staging path.
+For the tested files, prefer the FP32 models when latency matters. The INT8
+files are smaller, but still use FP32 convolutions.
 
-## Código
+## Code
 
-- `src/ep/opencl_ep.cpp`: registro, seleção da GPU, particionamento e callbacks.
-- `src/ep/resident_ops.h`: operações adicionais de OCR e quantização.
-- `src/runtime/opencl_runtime.cpp`: kernels, filas, eventos e pool de buffers.
-- `src/kernels/`: biblioteca standalone de microprogramas OpenCL C por arquitetura (ainda não integrada ao runtime).
-- `AGENTS.md`: regras de contribuição e manutenção da arquitetura.
-- `include/opencl_ep/`: interfaces de alocação, transferência e execução.
-- `tests/`: runners ORT, micrografos e scripts PowerShell.
+- `src/ep/opencl_ep.cpp`: registration, GPU selection, partitioning and callbacks.
+- `src/ep/resident_ops.h`: additional OCR and quantization operations.
+- `src/runtime/opencl_runtime.cpp`: kernels, queues, events and buffer pool.
+- `include/opencl_ep/`: allocation, transfer and execution interfaces.
+- `tests/`: ORT runners, micrographs and PowerShell scripts.
+
+## Standalone GPU microprograms
+
+See [kernel architecture](docs/kernel-architecture.md), [standalone OpenCL C sources](src/kernels/README.md) and [contributor instructions](AGENTS.md). These sources are not integrated into production dispatch or CMake yet.
